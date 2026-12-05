@@ -23,7 +23,7 @@ let browser;
   await page.goto(url);
   await page.waitForFunction(() => document.querySelectorAll('#connectors .pin').length === 48);
   assert.equal(await page.locator('#fabric-value').textContent(), '—');
-  assert.equal(await page.locator('#loss-value').textContent(), '—');
+  assert.equal(await page.locator('#uart-led-value').textContent(), 'Idle');
   assert.equal(await page.getByText('Unlock controls', { exact: true }).count(), 0);
   for (const header of ['J3', 'J4']) {
     const shell = page.locator(`.connector-shell[data-header="${header}"]`);
@@ -36,22 +36,23 @@ let browser;
     assert.match(await shell.locator('[data-number="9"]').textContent(), /GND/);
   }
   await page.screenshot({ path: path.join(output, 'plink-overview.png'), fullPage: true });
-  await page.getByRole('button', { name: 'J3 pin 6, SWO', exact: true }).click();
+  await page.getByRole('button', { name: 'J3 pin 6, nRST2', exact: true }).click();
   assert.match(await page.locator('#pin-inspector').textContent(), /T10/);
-  assert.equal(await page.locator('#pin-inspector button').count(), 0);
-  await page.getByRole('button', { name: 'J3 pin 15, IO0', exact: true }).click();
-  assert.equal(await page.locator('#pin-inspector button').count(), 3);
+  assert.equal(await page.locator('#pin-inspector button').count(), 1);
   const requests = [];
-  await page.route('**/api/pins/io0/set', route => {
+  await page.route('**/api/pins/nrst1/pulse', route => {
     requests.push(route.request());
     return route.fulfill({ json: { status: 'ok' } });
   });
   await Promise.all([
-    page.waitForResponse('**/api/pins/io0/set'),
-    page.getByRole('button', { name: 'High', exact: true }).click()
+    page.waitForResponse('**/api/pins/nrst1/pulse'),
+    page.getByRole('button', { name: 'Reset target', exact: true }).click()
   ]);
   assert.equal(requests[0].headers().authorization, undefined);
-  assert.deepEqual(requests[0].postDataJSON(), { val: 1 });
+  assert.deepEqual(requests[0].postDataJSON(), { ms: 50 });
+  await page.getByRole('button', { name: 'J4 pin 3, IO0', exact: true }).click();
+  assert.match(await page.locator('#pin-inspector').textContent(), /V18/);
+  assert.equal(await page.locator('#pin-inspector button').count(), 0);
   await page.getByRole('link', { name: 'Serial', exact: true }).click();
   await page.route('**/api/serial/send', route => {
     requests.push(route.request());
@@ -81,17 +82,18 @@ let browser;
   assert.match(await page.locator('#diagnostic-json').textContent(), /snapshots/);
   let age = 0;
   await page.route('**/api/metrics', route => route.fulfill({ json: {
-    pod1: { age_seconds: age, metrics: {
-      clock_hz: 2000000, active: false, swo: { buffered: 123, high_water: 456,
-        received: 500, hardware_dropped: 1, software_dropped: 2, framing_errors: 0 }
-    } }, uart: { state: 'unknown' }
+    pod1: { age_seconds: age, metrics: { clock_hz: 12000000, active: true, swd_attempts: 42 } },
+    pod2: { age_seconds: age, metrics: { clock_hz: 4000000, active: false, swd_attempts: 0 } },
+    pod3: { age_seconds: age, metrics: { clock_hz: 1000000, active: false, swd_attempts: 0 } },
+    uart: { state: 'unknown' }
   } }));
   await page.locator('#refresh').click();
-  await page.waitForFunction(() => document.querySelector('#loss-value').textContent === '3');
-  assert.equal(await page.locator('#clock-value').textContent(), '2.00 MHz');
+  await page.waitForFunction(() => document.querySelector('#clock-value').textContent === '12.00 MHz');
+  assert.equal(await page.locator('#swd2-value').textContent(), '4.00 MHz');
+  assert.equal(await page.locator('#swd3-value').textContent(), '1.00 MHz');
   age = 6;
   await page.locator('#refresh').click();
-  await page.waitForFunction(() => document.querySelector('#loss-value').textContent === '—');
+  await page.waitForFunction(() => document.querySelector('#clock-value').textContent === '—');
   await page.setViewportSize({ width: 390, height: 844 });
   for (const name of ['Pinout', 'Serial', 'Firmware', 'Status']) {
     await page.getByRole('link', { name, exact: true }).click();

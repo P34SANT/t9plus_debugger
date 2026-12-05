@@ -1,4 +1,4 @@
-/* Included by usbip_server.c: one bounded, single-owner composite session. */
+/* Included by usbip_server.c: one bounded, single-owner pod session. */
 #define MAX_URB_BYTES STREAM_RING_CAPACITY
 #define DAP_RESPONSE_DEPTH DAP_CONFIG_PACKET_COUNT
 
@@ -96,7 +96,7 @@ static void uart_link_pump(uart_link *u, short events)
     }
 }
 
-static bool complete_pending(int fd, composite_session *s)
+static bool complete_pending(int fd, composite_session *s, bool has_cdc)
 {
     USBIP_CMD_SUBMIT cmd;
     while (s->reply_count && pending_in_pop_ep(1, &cmd)) {
@@ -110,18 +110,20 @@ static bool complete_pending(int fd, composite_session *s)
         s->reply_head = (index + 1) % DAP_RESPONSE_DEPTH;
         --s->reply_count;
     }
-    for (int port = 0; port < 2; ++port) {
-        while (s->uart[port].rx.count && pending_in_pop_ep(port ? 5 : 3, &cmd)) {
-            uint8_t data[512];
-            size_t size = (size_t)cmd.transfer_buffer_length;
-            if (size > sizeof(data)) size = sizeof(data);
-            size = ring_read(&s->uart[port].rx, data, size);
-            if (!send_ret_submit(fd, &cmd, 0, data, size)) return false;
-        }
-        if (s->notify[port] && pending_in_pop_ep(port ? 4 : 2, &cmd)) {
-            uint8_t notification[10] = {0xA1, 0x20, 0, 0, port ? 3 : 1, 0, 2, 0, 3, 0};
-            if (!send_ret_submit(fd, &cmd, 0, notification, sizeof(notification))) return false;
-            s->notify[port] = false;
+    if (has_cdc) {
+        for (int port = 0; port < 2; ++port) {
+            while (s->uart[port].rx.count && pending_in_pop_ep(port ? 5 : 3, &cmd)) {
+                uint8_t data[512];
+                size_t size = (size_t)cmd.transfer_buffer_length;
+                if (size > sizeof(data)) size = sizeof(data);
+                size = ring_read(&s->uart[port].rx, data, size);
+                if (!send_ret_submit(fd, &cmd, 0, data, size)) return false;
+            }
+            if (s->notify[port] && pending_in_pop_ep(port ? 4 : 2, &cmd)) {
+                uint8_t notification[10] = {0xA1, 0x20, 0, 0, port ? 3 : 1, 0, 2, 0, 3, 0};
+                if (!send_ret_submit(fd, &cmd, 0, notification, sizeof(notification))) return false;
+                s->notify[port] = false;
+            }
         }
     }
     return true;
@@ -156,7 +158,17 @@ static bool complete_unlink(int fd, uint32_t sequence, uint32_t target)
     return send_all(fd, &response, sizeof(response));
 }
 
-static void run_plink_session(int fd)
+static void write_pod_stats(const plink_pod_desc *pod)
+{
+    FILE *stats = fopen(pod->stats_tmp_path, "w");
+    if (stats) {
+        dap_write_stats(stats);
+        if (fclose(stats) == 0)
+            rename(pod->stats_tmp_path, pod->stats_path);
+    }
+}
+
+static void run_plink_session(int fd, const plink_pod_desc *pod)
 {
     if (!is_fpga_operating()) return;
     composite_session *s = calloc(1, sizeof(*s));
@@ -164,35 +176,48 @@ static void run_plink_session(int fd)
     s->uart[0].fd = s->uart[1].fd = -1;
     s->notify[0] = s->notify[1] = true;
     pending_in_init();
+
+    dap_pod_config cfg = {
+        .index = pod->index,
+        .hw_base = pod->hw_base,
+        .product_str = pod->product_str,
+        .serial_str = pod->serial_str,
+    };
+    dap_configure_pod(&cfg);
     dap_init(); /* Only after the pod lock has been acquired. */
+
     while (!stop_requested) {
+        dap_activity_poll();
         if (monotonic_ms() - s->last_snapshot >= 1000) {
-            FILE *stats = fopen("/run/plink/pod1.json.tmp", "w");
-            if (stats) {
-                dap_write_stats(stats);
-                if (fclose(stats) == 0)
-                    rename("/run/plink/pod1.json.tmp", "/run/plink/pod1.json");
-            }
+            write_pod_stats(pod);
             s->last_snapshot = monotonic_ms();
         }
-        for (int port = 0; port < 2; ++port)
-            uart_link_connect(&s->uart[port], 2000 + port);
-        if (!complete_pending(fd, s)) break;
-        struct pollfd polls[3] = {{ .fd = fd, .events = POLLIN }};
-        for (int port = 0; port < 2; ++port) {
-            uart_link *u = &s->uart[port];
-            polls[port + 1].fd = u->fd;
-            if (ring_space(&u->rx)) polls[port + 1].events |= POLLIN;
-            if (u->connecting || u->tx.count) polls[port + 1].events |= POLLOUT;
+        if (pod->has_cdc) {
+            for (int port = 0; port < 2; ++port)
+                uart_link_connect(&s->uart[port], 2000 + port);
         }
-        int result = poll(polls, 3, 20);
+        if (!complete_pending(fd, s, pod->has_cdc)) break;
+
+        struct pollfd polls[3] = {{ .fd = fd, .events = POLLIN }};
+        nfds_t nfds = 1;
+        if (pod->has_cdc) {
+            nfds = 3;
+            for (int port = 0; port < 2; ++port) {
+                uart_link *u = &s->uart[port];
+                polls[port + 1].fd = u->fd;
+                if (ring_space(&u->rx)) polls[port + 1].events |= POLLIN;
+                if (u->connecting || u->tx.count) polls[port + 1].events |= POLLOUT;
+            }
+        }
+        int result = poll(polls, nfds, 20);
         if (result < 0) { if (errno == EINTR) continue; break; }
-        for (int port = 0; port < 2; ++port)
-            uart_link_pump(&s->uart[port], polls[port + 1].revents);
-        if (!complete_pending(fd, s)) break;
+        if (pod->has_cdc) {
+            for (int port = 0; port < 2; ++port)
+                uart_link_pump(&s->uart[port], polls[port + 1].revents);
+        }
+        if (!complete_pending(fd, s, pod->has_cdc)) break;
         if (!(polls[0].revents & POLLIN)) {
             if (polls[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
-            dap_activity_idle();
             continue;
         }
         uint32_t code;
@@ -211,11 +236,13 @@ static void run_plink_session(int fd)
         if (!receive_submit(fd, &cmd)) break;
         size_t length = (size_t)cmd.transfer_buffer_length;
         if (cmd.direction == 0 && !recv_all(fd, s->payload, length)) break;
-        if (cmd.ep < 0 || cmd.ep > 5 ||
-            ((cmd.ep == 2 || cmd.ep == 4) && cmd.direction != 1)) {
+
+        int max_ep = pod->has_cdc ? 5 : 1;
+        if (cmd.ep < 0 || cmd.ep > max_ep ||
+            (pod->has_cdc && (cmd.ep == 2 || cmd.ep == 4) && cmd.direction != 1)) {
             if (!send_ret_submit(fd, &cmd, -EPIPE, NULL, 0)) break;
         } else if (cmd.ep == 0) {
-            if (!handle_control_transfer(fd, &cmd, s->payload, length)) break;
+            if (!handle_control_transfer(fd, pod, &cmd, s->payload, length)) break;
         } else if (!length) {
             if (!send_ret_submit(fd, &cmd, 0, NULL, 0)) break;
         } else if (cmd.direction == 1) {
@@ -240,18 +267,16 @@ static void run_plink_session(int fd)
         }
     }
     dap_session_close();
-    FILE *stats = fopen("/run/plink/pod1.json.tmp", "w");
-    if (stats) {
-        dap_write_stats(stats);
-        if (fclose(stats) == 0) rename("/run/plink/pod1.json.tmp", "/run/plink/pod1.json");
-    }
-    for (int port = 0; port < 2; ++port) {
-        uart_link *u = &s->uart[port];
-        fprintf(stderr, "[CDC%d] rx=%llu tx=%llu rx_high=%zu tx_high=%zu reconnects=%llu errors=%llu unsent=%zu\n",
-                port, (unsigned long long)u->rx.bytes_in, (unsigned long long)u->tx.bytes_out,
-                u->rx.high_water, u->tx.high_water, (unsigned long long)u->reconnects,
-                (unsigned long long)u->errors, u->tx.count);
-        uart_link_close(u);
+    write_pod_stats(pod);
+    if (pod->has_cdc) {
+        for (int port = 0; port < 2; ++port) {
+            uart_link *u = &s->uart[port];
+            fprintf(stderr, "[CDC%d] rx=%llu tx=%llu rx_high=%zu tx_high=%zu reconnects=%llu errors=%llu unsent=%zu\n",
+                    port, (unsigned long long)u->rx.bytes_in, (unsigned long long)u->tx.bytes_out,
+                    u->rx.high_water, u->tx.high_water, (unsigned long long)u->reconnects,
+                    (unsigned long long)u->errors, u->tx.count);
+            uart_link_close(u);
+        }
     }
     free(s);
 }

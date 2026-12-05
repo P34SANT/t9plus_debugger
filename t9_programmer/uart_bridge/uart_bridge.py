@@ -251,8 +251,8 @@ class AxiUartLiteBridgeServer:
                         return False
 
             with open("/run/plink/fpga-ready") as ready:
-                if ready.read() != "plink-abi-2\n":
-                    raise RuntimeError("No verified ABI 2 FPGA release")
+                if ready.read() != "plink-abi-3\n":
+                    raise RuntimeError("No verified ABI 3 FPGA release")
 
             self.fd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
             self.mem = mmap.mmap(
@@ -390,8 +390,8 @@ class AxiUartLiteBridgeServer:
 async def main():
     logger.info("Starting Antminer T9+ TCP UART Bridge Services...")
     with open("/run/plink/fpga-ready") as ready:
-        if ready.read() != "plink-abi-2\n":
-            raise RuntimeError("No verified ABI 2 FPGA release")
+        if ready.read() != "plink-abi-3\n":
+            raise RuntimeError("No verified ABI 3 FPGA release")
 
     uart0_server = TTYBridgeServer(
         CONFIG["uart0"]["device"],

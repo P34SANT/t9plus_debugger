@@ -98,7 +98,7 @@ class WebApiTests(unittest.TestCase):
         with patch.object(daemon.SysfsGPIO, "read", return_value=None):
             status, _, body = self.request("/api/pins")
         self.assertEqual(status, 200)
-        self.assertIsNone(json.loads(body)["boot0"]["current_val"])
+        self.assertIsNone(json.loads(body)["nrst1"]["current_val"])
 
     def test_sse_preserves_multiline_and_spaces(self):
         handler = object.__new__(daemon.RestApiHandler)
@@ -115,7 +115,9 @@ class WebApiTests(unittest.TestCase):
         with patch.object(daemon.SysfsGPIO, "set_direction") as direction, \
                 patch.object(daemon.time, "sleep", side_effect=RuntimeError("interrupted")):
             with self.assertRaises(RuntimeError):
-                manager.pulse("target_nrst")
+                manager.pulse("nrst0")
+                manager.pulse("nrst1")
+                manager.pulse("nrst2")
             self.assertEqual([call.args[1] for call in direction.call_args_list], ["low", "in"])
 
     def test_source_contains_no_storage_or_external_scripts(self):

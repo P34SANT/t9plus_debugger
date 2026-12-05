@@ -139,9 +139,9 @@ def start():
     ensure_bridge_stopped()
     if Path("/sys/module/uartlite").exists() or OVERLAY.exists():
         raise RuntimeError("Unowned UARTLite module/overlay already exists")
-    if (Path("/run/plink/fpga-ready").read_text() != "plink-abi-2\n" or
+    if (Path("/run/plink/fpga-ready").read_text() != "plink-abi-3\n" or
             Path("/sys/class/fpga_manager/fpga0/state").read_text().strip() != "operating"):
-        raise RuntimeError("A verified operating ABI 2 FPGA is required")
+        raise RuntimeError("A verified operating ABI 3 FPGA is required")
     if (DT / "axi/serial@42c00000").exists():
         raise RuntimeError("An existing device-tree node already owns UART1")
     if (DT / "plink-uartlite-clock").exists():
@@ -152,7 +152,11 @@ def start():
         with mmap.mmap(fd, 4096, access=mmap.ACCESS_READ, offset=0xF8000000) as registers:
             if struct.unpack_from("<I", registers, 0x170)[0] != 0x00100A00:
                 raise RuntimeError("FCLK0 no longer matches the verified 100 MHz configuration")
-        for address, expected in ((0x43C00000, 0x53574402), (0x43C20000, 0x53574F02)):
+        for address, expected in (
+            (0x43C00000, 0x53574403),
+            (0x43C10000, 0x53574403),
+            (0x43C20000, 0x53574403),
+        ):
             with mmap.mmap(fd, 4096, access=mmap.ACCESS_READ, offset=address) as registers:
                 if struct.unpack_from("<I", registers, 0x18)[0] != expected:
                     raise RuntimeError("FPGA identity mismatch")

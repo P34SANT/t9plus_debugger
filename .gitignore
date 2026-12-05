@@ -8,3 +8,5 @@ __pycache__/
 *.pyc
 releases/
 build_source_snapshot.json
+t9_programmer/plink-rs/target/
+t9_programmer/plink-rs/Cargo.lock

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail offline if canonical pin mapping, XDC, GPIO configuration or C diverge."""
+"""Fail offline if canonical pin mapping, XDC, GPIO configuration or Rust HAL diverge."""
 import json
 from pathlib import Path
 import re
@@ -27,12 +27,16 @@ def check(root):
                       entry["line"], entry["sysfs_gpio"])
             if actual != expected:
                 raise ValueError(f"GPIO configuration mismatch: {pin['name']}")
-    config = (root / "t9_programmer/usbip_dap/DAP_config.h").read_text()
-    for name, expected in (("PIN_SWCLK", 0), ("PIN_SWDIO", 1), ("PIN_NRST", 2),
-                           ("BOOT0_SYSFS_GPIO", 569)):
-        match = re.search(r"#define\s+" + name + r"\s+(\d+)", config)
-        if not match or int(match[1]) != expected:
-            raise ValueError(f"C pin-map mismatch: {name}")
+    swd_rs = (root / "t9_programmer/plink-rs/crates/plink-hal/src/swd.rs").read_text()
+    mmio_rs = (root / "t9_programmer/plink-rs/crates/plink-hal/src/mmio.rs").read_text()
+    for name, expected in (("SWD_HW_BASE_POD0", "0x43C0_0000"),
+                           ("SWD_HW_BASE_POD1", "0x43C1_0000"),
+                           ("SWD_HW_BASE_POD2", "0x43C2_0000")):
+        match = re.search(r"pub const\s+" + name + r":\s*u32\s*=\s*(0x[0-9A-Fa-f_]+);", swd_rs)
+        if not match or match[1] != expected:
+            raise ValueError(f"Rust HAL hardware-base mismatch: {name}")
+    if '"plink-abi-4\\n"' not in mmio_rs:
+        raise ValueError("Rust HAL ABI readiness string mismatch")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 [Unit]
-Description=Antminer T9+ Dual-Channel TCP UART Bridge
+Description=Antminer T9+ Rust Dual-Channel TCP UART Bridge (ABI 4 UIO IRQ)
 After=t9-fpga.service network.target
 Requires=t9-fpga.service
 PartOf=t9-fpga.service
@@ -7,8 +7,8 @@ PartOf=t9-fpga.service
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/opt/plink/current/t9_programmer/uart_bridge
-ExecStart=/usr/bin/python3 /opt/plink/current/t9_programmer/uart_bridge/uart_bridge.py
+WorkingDirectory=/opt/plink/current/t9_programmer
+ExecStart=/opt/plink/current/t9_programmer/bin/t9-uart-bridge
 Restart=always
 RestartSec=2
 StandardOutput=journal

@@ -1,0 +1,9 @@
+[package]
+name = "t9-cmsis-dap"
+version = "0.4.0"
+edition = "2021"
+
+[dependencies]
+plink-hal = { path = "../../crates/plink-hal" }
+plink-dap = { path = "../../crates/plink-dap" }
+libc = "0.2"

@@ -63,7 +63,7 @@ def analyze(data):
                       if (match := LINE.fullmatch(line))]}
 
 
-def error_deltas(baseline, after, include_swo=False):
+def error_deltas(baseline, after):
     """Unknown/stale metrics cannot qualify traffic as loss-free."""
     before = baseline.get("uart", {})
     current = after.get("uart", {})
@@ -84,16 +84,6 @@ def error_deltas(baseline, after, include_swo=False):
             deltas[key] = (uart_after[key] - uart_before[key]) & 0xFFFFFFFF
     if any(deltas.values()):
         errors.append("Kernel UART error counters increased")
-    if include_swo:
-        pod = after.get("pod1", {})
-        age = pod.get("age_seconds")
-        swo = pod.get("metrics", {}).get("swo", {})
-        if not isinstance(age, (int, float)) or not 0 <= age <= 3:
-            errors.append("Fresh SWO metrics are required")
-        # SWO start resets capture counters; require measured zero, not absent.
-        for key in ("software_dropped", "hardware_dropped", "framing_errors"):
-            if swo.get(key) != 0:
-                errors.append("Missing or nonzero SWO counter: " + key)
     return deltas, errors
 
 
@@ -103,7 +93,6 @@ def main():
     parser.add_argument("--seconds", type=float, default=10)
     parser.add_argument("--warmup", type=float, default=5)
     parser.add_argument("--ports", nargs="+", default=["COM6", "COM10"])
-    parser.add_argument("--swo", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not args.allow_live_hardware:
@@ -117,19 +106,11 @@ def main():
     monotonic_start = time.monotonic()
     baseline = metrics()
     ready = threading.Barrier(len(args.ports) + 1)
-    duration = args.seconds + (2 if args.swo else 0)
+    duration = args.seconds
     with ThreadPoolExecutor(max_workers=len(args.ports)) as pool:
         futures = {port: pool.submit(capture, port, args.warmup, duration, ready)
                    for port in args.ports}
         ready.wait(timeout=args.warmup + 20)
-        if args.swo:
-            root = Path(__file__).resolve().parents[2]
-            command = [sys.executable, str(root / "scripts/swo_dap_test.py"),
-                       "--allow-live-hardware", "--seconds", str(args.seconds),
-                       "--output", str(args.output / "swo.bin")]
-            result = subprocess.run(command, check=False, timeout=args.seconds + 20)
-            if result.returncode:
-                raise RuntimeError("Concurrent SWO capture failed")
         serial_results = {}
         for port, future in futures.items():
             data, discarded = future.result(timeout=duration + 10)
@@ -153,17 +134,7 @@ def main():
               "seconds": duration, "warmup_seconds": args.warmup,
               "serial": serial_results, "common_pulses": len(common),
               "metrics_before": baseline, "metrics_after": after}
-    if args.swo:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-        from swo_dap_test import decode_itm_port0
-        text = decode_itm_port0((args.output / "swo.bin").read_bytes())
-        ids = [int(value) for value in re.findall(r"\[SWO\] ITM Trace Pulse #(\d+)", text)]
-        report["swo"] = {"pulses": len(ids), "ids": ids,
-                         "consecutive": all(b == a + 1 for a, b in zip(ids, ids[1:])),
-                         "common_with_serial": len(set(ids) & common)}
-        failed |= len(ids) < 2 or not report["swo"]["consecutive"] or not set(ids).issubset(common)
-    report["kernel_error_deltas"], report["metric_errors"] = error_deltas(
-        baseline, after, args.swo)
+    report["kernel_error_deltas"], report["metric_errors"] = error_deltas(baseline, after)
     failed |= bool(report["metric_errors"])
     report["host_elapsed_seconds"] = time.monotonic() - monotonic_start
     report["passed"] = not failed
@@ -174,8 +145,6 @@ def main():
         port: {**{key: value for key, value in item.items() if key not in ("ids", "ticks")},
                "id_range": [item["ids"][0], item["ids"][-1]] if item["ids"] else []}
         for port, item in serial_results.items()}
-    if args.swo:
-        summary["swo"] = {key: value for key, value in report["swo"].items() if key != "ids"}
     print(json.dumps(summary, indent=2))
     return int(failed)
 

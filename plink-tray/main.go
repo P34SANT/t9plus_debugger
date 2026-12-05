@@ -87,9 +87,10 @@ const (
 	CMD_ATTACH     = 1001
 	CMD_DETACH     = 1002
 	CMD_WEBUI      = 1003
-	CMD_RESET      = 1004
-	CMD_BOOTLOADER = 1005
+	CMD_RESET_1    = 1004
+	CMD_RESET_2    = 1005
 	CMD_AUTOATTACH = 1006
+	CMD_RESET_3    = 1007
 	CMD_EXIT       = 1099
 )
 
@@ -206,20 +207,43 @@ func runCmdSilent(name string, args ...string) ([]byte, error) {
 	return cmd.CombinedOutput()
 }
 
-func matchingPorts(out []byte) []int {
+var usbipBusIDs = []string{"1-1", "1-2", "1-3"}
+
+func matchingPortsForBusID(out []byte, busID string) []int {
 	var ports []int
 	port := -1
+	want := "usbip://" + BOARD_IP + ":3240/" + busID
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "Port ") {
 			fields := strings.Fields(line)
-			port, _ = strconv.Atoi(strings.TrimSuffix(fields[1], ":"))
+			if len(fields) >= 2 {
+				port, _ = strconv.Atoi(strings.TrimSuffix(fields[1], ":"))
+			}
 		}
-		if port >= 0 && strings.TrimSpace(strings.TrimPrefix(line, "->")) == "usbip://"+BOARD_IP+":3240/1-1" {
+		if port >= 0 && strings.TrimSpace(strings.TrimPrefix(line, "->")) == want {
 			ports = append(ports, port)
 		}
 	}
 	return ports
+}
+
+func matchingPorts(out []byte) []int {
+	var ports []int
+	for _, busID := range usbipBusIDs {
+		ports = append(ports, matchingPortsForBusID(out, busID)...)
+	}
+	return ports
+}
+
+func attachedProbeCount(out []byte) int {
+	count := 0
+	for _, busID := range usbipBusIDs {
+		if len(matchingPortsForBusID(out, busID)) == 1 {
+			count++
+		}
+	}
+	return count
 }
 
 func isUsbipPortAttached() bool {
@@ -227,7 +251,7 @@ func isUsbipPortAttached() bool {
 	if err != nil {
 		return false
 	}
-	return len(matchingPorts(out)) == 1
+	return attachedProbeCount(out) == len(usbipBusIDs)
 }
 
 func detachUsbip() {
@@ -247,33 +271,43 @@ func attachUsbip() bool {
 	defer connectionMu.Unlock()
 	out, err := runCmdSilent(USBIP_PATH, "port")
 	if err != nil { return false }
-	ports := matchingPorts(out)
-	if len(ports) != 0 { return len(ports) == 1 }
 
-	// Attach Pod #1 (CMSIS-DAP + Dual COM) silently in background
-	if _, err := runCmdSilent(USBIP_PATH, "attach", "--once", "-r", BOARD_IP, "-b", "1-1"); err != nil {
-		return false
+	for _, busID := range usbipBusIDs {
+		ports := matchingPortsForBusID(out, busID)
+		if len(ports) > 0 {
+			continue // Never issue duplicate attach if already present.
+		}
+		if _, err := runCmdSilent(USBIP_PATH, "attach", "--once", "-r", BOARD_IP, "-b", busID); err != nil {
+			continue
+		}
 	}
 	return isUsbipPortAttached()
 }
 
-func apiPost(endpoint string) {
+func apiPost(endpoint string, body string) {
+	if body == "" {
+		body = "{}"
+	}
 	go func() {
 		url := fmt.Sprintf("http://%s:%d%s", BOARD_IP, WEB_PORT, endpoint)
-		req, err := http.NewRequest("POST", url, bytes.NewBuffer([]byte("{}")))
+		req, err := http.NewRequest("POST", url, bytes.NewBufferString(body))
 		if err != nil {
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
-		token := os.Getenv("PLINK_API_TOKEN")
-		if token == "" {
-			setTrayState(true, isUsbipPortAttached(), "Plink Control", "Set PLINK_API_TOKEN to enable target control.")
-			return
+		if token := os.Getenv("PLINK_API_TOKEN"); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
 		client := http.Client{Timeout: 2 * time.Second}
 		resp, err := client.Do(req)
-		if err == nil { resp.Body.Close() }
+		if err != nil {
+			setTrayState(false, isUsbipPortAttached(), "Plink Control", fmt.Sprintf("Request failed: %v", err))
+			return
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			setTrayState(true, isUsbipPortAttached(), "Plink Control", fmt.Sprintf("Action rejected (HTTP %d)", resp.StatusCode))
+		}
 	}()
 }
 
@@ -312,7 +346,7 @@ func startEventDrivenMonitor() {
 			}
 
 			if attached {
-				setTrayState(true, true, "Plink Connected", "Pod connected (CMSIS-DAP + Dual COM).")
+				setTrayState(true, true, "Plink Connected", "3× CMSIS-DAP v2 probes + Dual COM attached.")
 			} else {
 				setTrayState(true, false, "Plink Connected", "Pod online at 192.168.2.99")
 			}
@@ -363,15 +397,16 @@ func showContextMenu(hwnd uintptr) {
 	pAppendMenuW.Call(hMenu, autoFlags, CMD_AUTOATTACH, uintptr(unsafe.Pointer(utf16Ptr("Auto-Attach on Detect"))))
 
 	if attached {
-		pAppendMenuW.Call(hMenu, MF_STRING, CMD_DETACH, uintptr(unsafe.Pointer(utf16Ptr("Detach USB/IP Device"))))
+		pAppendMenuW.Call(hMenu, MF_STRING, CMD_DETACH, uintptr(unsafe.Pointer(utf16Ptr("Detach USB/IP Probes (3× SWD)"))))
 	} else {
-		pAppendMenuW.Call(hMenu, MF_STRING, CMD_ATTACH, uintptr(unsafe.Pointer(utf16Ptr("Attach USB/IP Device Now"))))
+		pAppendMenuW.Call(hMenu, MF_STRING, CMD_ATTACH, uintptr(unsafe.Pointer(utf16Ptr("Attach USB/IP Probes (3× SWD)"))))
 	}
 
 	pAppendMenuW.Call(hMenu, MF_SEPARATOR, 0, 0)
-	pAppendMenuW.Call(hMenu, MF_STRING, CMD_WEBUI, uintptr(unsafe.Pointer(utf16Ptr("Open Web Flasher & Dashboard (:8080)"))))
-	pAppendMenuW.Call(hMenu, MF_STRING, CMD_RESET, uintptr(unsafe.Pointer(utf16Ptr("Target: Pulse nRST (50ms)"))))
-	pAppendMenuW.Call(hMenu, MF_STRING, CMD_BOOTLOADER, uintptr(unsafe.Pointer(utf16Ptr("Target: Trigger Bootloader Mode"))))
+	pAppendMenuW.Call(hMenu, MF_STRING, CMD_WEBUI, uintptr(unsafe.Pointer(utf16Ptr("Open Web Dashboard (:8080)"))))
+	pAppendMenuW.Call(hMenu, MF_STRING, CMD_RESET_1, uintptr(unsafe.Pointer(utf16Ptr("Target: Pulse SWD1 nRST (T14, 50ms)"))))
+	pAppendMenuW.Call(hMenu, MF_STRING, CMD_RESET_2, uintptr(unsafe.Pointer(utf16Ptr("Target: Pulse SWD2 nRST (T10, 50ms)"))))
+	pAppendMenuW.Call(hMenu, MF_STRING, CMD_RESET_3, uintptr(unsafe.Pointer(utf16Ptr("Target: Pulse SWD3 nRST (T17, 50ms)"))))
 
 	pAppendMenuW.Call(hMenu, MF_SEPARATOR, 0, 0)
 	pAppendMenuW.Call(hMenu, MF_STRING, CMD_EXIT, uintptr(unsafe.Pointer(utf16Ptr("Exit Plink Tray"))))
@@ -400,7 +435,7 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 		case CMD_ATTACH:
 			go func() {
 				if attachUsbip() {
-					setTrayState(true, true, "Plink Connected", "Pod attached successfully.")
+					setTrayState(true, true, "Plink Connected", "3× CMSIS-DAP v2 probes attached.")
 				}
 			}()
 		case CMD_DETACH:
@@ -418,10 +453,12 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 			stateMu.Unlock()
 		case CMD_WEBUI:
 			exec.Command("rundll32", "url.dll,FileProtocolHandler", fmt.Sprintf("http://%s:%d", BOARD_IP, WEB_PORT)).Start()
-		case CMD_RESET:
-			apiPost("/api/programmer/reset")
-		case CMD_BOOTLOADER:
-			apiPost("/api/programmer/bootloader")
+		case CMD_RESET_1:
+			apiPost("/api/programmer/reset", `{"pin":"nrst0"}`)
+		case CMD_RESET_2:
+			apiPost("/api/programmer/reset", `{"pin":"nrst1"}`)
+		case CMD_RESET_3:
+			apiPost("/api/programmer/reset", `{"pin":"nrst2"}`)
 		case CMD_EXIT:
 			pShell_NotifyIconW.Call(NIM_DELETE, uintptr(unsafe.Pointer(&nidMain)))
 			pPostQuitMessage.Call(0)

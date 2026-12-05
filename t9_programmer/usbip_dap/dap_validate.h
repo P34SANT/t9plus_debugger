@@ -9,12 +9,16 @@ static inline int dap_request_valid(const uint8_t *data, size_t size)
     if (!data || !size || size > 512) return 0;
     size_t minimum = 1;
     switch (data[0]) {
-    case 0x00: case 0x02: case 0x13: case 0x17: case 0x18: case 0x1A: case 0x1E:
+    case 0x00: case 0x02: case 0x13:
         minimum = 2; break;
-    case 0x01: case 0x09: case 0x1C: minimum = 3; break;
-    case 0x04: case 0x08: minimum = 6; break;
-    case 0x10: minimum = 7; break;
-    case 0x11: case 0x19: minimum = 5; break;
+    case 0x01: case 0x09:
+        minimum = 3; break;
+    case 0x04: case 0x08:
+        minimum = 6; break;
+    case 0x10:
+        minimum = 7; break;
+    case 0x11:
+        minimum = 5; break;
     case 0x12:
         if (size < 2) return 0;
         return size >= 2 + ((data[1] ? data[1] : 256) + 7u) / 8u;

@@ -36,14 +36,15 @@
     <section id="pinout" class="view" aria-label="Pinout">
       <div class="summary-bar">
         <span><span class="summary-label">FPGA</span><strong id="fabric-value">—</strong></span>
-        <span><span class="summary-label">SWD</span><strong id="clock-value">—</strong></span>
-        <span><span class="summary-label">SWO buffer</span><strong id="buffer-value">—</strong></span>
-        <span><span class="summary-label">Dropped</span><strong id="loss-value">—</strong></span>
+        <span><span class="summary-label">SWD1</span><strong id="clock-value">—</strong></span>
+        <span><span class="summary-label">SWD2</span><strong id="swd2-value">—</strong></span>
+        <span><span class="summary-label">SWD3</span><strong id="swd3-value">—</strong></span>
+        <span><span class="summary-label">D3 UART</span><strong id="uart-led-value">—</strong></span>
         <a href="#status">Details <span aria-hidden="true">→</span></a>
       </div>
       <div class="pinout-heading"><p>Board-side view · odd pins on top</p><span>3.3 V logic</span></div>
       <div id="connectors"></div>
-      <div class="pinout-key" aria-label="Signal colors"><span class="debug">SWD</span><span class="trace">SWO</span><span class="uart">UART</span><span class="gpio">GPIO</span><span class="power">Power</span><span class="ground">Ground</span></div>
+      <div class="pinout-key" aria-label="Signal colors"><span class="debug">SWD</span><span class="uart">UART</span><span class="gpio">GPIO</span><span class="power">Power</span><span class="ground">Ground</span></div>
       <article id="pin-inspector" class="panel inspector" aria-live="polite"><div><h2>Pin details</h2><p class="muted">Select a pin above.</p></div></article>
     </section>
 
@@ -72,7 +73,7 @@
             <label class="checkbox"><input id="flash-reset" type="checkbox" checked> Reset when finished</label>
             <button class="button primary" type="submit">Flash firmware</button>
           </form>
-          <p class="help-text">STM32 UART flashing requires BOOT0 wiring. J3 pin 6 is currently assigned to SWO.</p>
+          <p class="help-text">STM32 UART flashing requires an explicit J4 BOOT0 pin. J3 pin 6 is assigned to SWD2 nRST.</p>
         </article>
         <article class="panel console-panel">
           <div class="panel-heading"><h2>Log</h2><div class="toolbar"><button id="logs-clear" class="button" type="button">Clear</button><button id="logs-connect" class="button" type="button">Connect</button></div></div>
@@ -92,8 +93,8 @@
         <div class="table-scroll"><table><thead><tr><th>Port</th><th>Backend</th><th>Received</th><th>Sent</th><th>Errors</th></tr></thead><tbody id="uart-summary"></tbody></table></div>
       </article>
       <article class="panel">
-        <div class="panel-heading"><h2>SWO</h2><span class="muted">Current capture</span></div>
-        <dl id="swo-details" class="device-details"></dl>
+        <div class="panel-heading"><h2>SWD channels</h2><span class="muted">Parallel CMSIS-DAP v2 probes</span></div>
+        <div class="table-scroll"><table><thead><tr><th>Channel</th><th>Bus ID</th><th>Status</th><th>SWD Clock</th><th>Transfers</th></tr></thead><tbody id="swd-summary"></tbody></table></div>
       </article>
       <details class="panel raw-data"><summary>Raw data</summary><div class="raw-toolbar"><button id="download-metrics" class="button" type="button">Download JSON</button></div><pre id="diagnostic-json" tabindex="0"></pre></details>
     </section>

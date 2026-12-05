@@ -13,20 +13,23 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b 1
 )
 
-echo [*] Checking existing attachment...
-"C:\Program Files\USBip\usbip.exe" port | findstr /c:"usbip://192.168.2.99:3240/1-1" >nul 2>&1
-if %ERRORLEVEL% EQU 0 (
-    echo [*] Already attached. No reset or reconnect performed.
-    exit /b 0
+echo [*] Checking and attaching Plink 3x CMSIS-DAP + Dual COM probes...
+for %%B in (1-1 1-2 1-3) do (
+    "C:\Program Files\USBip\usbip.exe" port | findstr /c:"usbip://192.168.2.99:3240/%%B" >nul 2>&1
+    if errorlevel 1 (
+        echo [*] Attaching busid %%B...
+        "C:\Program Files\USBip\usbip.exe" attach --once -r 192.168.2.99 -b %%B
+    ) else (
+        echo [*] Busid %%B already attached. Skipping.
+    )
 )
-
-echo [*] Attaching Plink composite device (busid 1-1)...
-"C:\Program Files\USBip\usbip.exe" attach --once -r 192.168.2.99 -b 1-1
 
 "C:\Program Files\USBip\usbip.exe" port | findstr /c:"192.168.2.99" >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
-    echo [+] SUCCESS: Plink pod attached to Windows!
-    echo     CMSIS-DAP v2 [WinUSB] and Native COM Ports Active.
+    echo [+] SUCCESS: Plink 3x probes active on Windows!
+    echo     1-1: SWD1 CMSIS-DAP v2 + UART0/UART1
+    echo     1-2: SWD2 CMSIS-DAP v2
+    echo     1-3: SWD3 CMSIS-DAP v2
     echo     Ready for Keil uVision, IAR EWARM, OpenOCD, and pyOCD.
 ) else (
     echo [-] Failed to attach device. Please verify board service status.

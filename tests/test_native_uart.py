@@ -139,20 +139,15 @@ class NativeUartTests(unittest.TestCase):
         uart = {"backend": "kernel_tty_irq", "counter_state": "measured",
                 "hardware_overruns": 0, "kernel_buffer_overruns": 0,
                 "framing_errors": 0, "parity_errors": 0}
-        snapshot = {"uart": {"age_seconds": 0.1, "metrics": {"uart1": uart}},
-                    "pod1": {"age_seconds": 0.1, "metrics": {"swo": {
-                        "software_dropped": 0, "hardware_dropped": 0, "framing_errors": 0}}}}
-        self.assertFalse(qualify.error_deltas(snapshot, snapshot, True)[1])
-        self.assertTrue(qualify.error_deltas({}, snapshot, True)[1])
+        snapshot = {"uart": {"age_seconds": 0.1, "metrics": {"uart1": uart}}}
+        self.assertFalse(qualify.error_deltas(snapshot, snapshot)[1])
+        self.assertTrue(qualify.error_deltas({}, snapshot)[1])
         changed = json.loads(json.dumps(snapshot))
         changed["uart"]["age_seconds"] = 30
-        self.assertTrue(qualify.error_deltas(snapshot, changed, True)[1])
-        changed = json.loads(json.dumps(snapshot))
-        changed["pod1"]["metrics"]["swo"]["hardware_dropped"] = 1
-        self.assertTrue(qualify.error_deltas(snapshot, changed, True)[1])
+        self.assertTrue(qualify.error_deltas(snapshot, changed)[1])
         changed = json.loads(json.dumps(snapshot))
         changed["uart"]["metrics"]["uart1"]["hardware_overruns"] = 1
-        deltas, errors = qualify.error_deltas(snapshot, changed, True)
+        deltas, errors = qualify.error_deltas(snapshot, changed)
         self.assertEqual(deltas["hardware_overruns"], 1)
         self.assertTrue(errors)
 

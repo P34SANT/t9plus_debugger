@@ -33,16 +33,19 @@ function navigate() {
 const groundPins = new Set([1, 2, 9, 10, 13, 14, 19, 20, 23, 24]);
 // Physical contacts shown in the original board pinout (t9_v12_pins.xdc).
 // These have no GPIO controls in the current programmer bitstream.
-const j4Pads = { 11: 'W14', 12: 'Y14', 15: 'Y17', 17: 'B19', 18: 'B20', 21: 'K16', 22: 'J16' };
+const j4Pads = { 11: 'W14', 12: 'Y14', 15: 'Y17', 17: 'B19', 18: 'A20', 21: 'K16', 22: 'J16' };
 function pinInfo(header, number) {
   const mapped = state.map.find(pin => pin.header === header && pin.pin === number);
   if (mapped) {
     let label = mapped.name.toUpperCase(), category = 'gpio';
-    if (mapped.port.includes('swo')) { label = header === 'J3' ? 'SWO' : 'SWO1'; category = 'trace'; }
-    else if (mapped.port.includes('swclk')) { label = header === 'J3' ? 'SWCLK' : 'SWCLK1'; category = 'debug'; }
-    else if (mapped.port.includes('swdio')) { label = header === 'J3' ? 'SWDIO' : 'SWDIO1'; category = 'debug'; }
-    else if (mapped.port.includes('nrst')) { label = header === 'J3' ? 'nRST' : 'nRST1'; category = 'debug'; }
-    else if (mapped.port.includes('uart')) category = 'uart';
+    const ch = mapped.name.match(/^(swclk|swdio|nrst)(\d)$/);
+    if (ch) {
+      const prefix = ch[1] === 'nrst' ? 'nRST' : ch[1].toUpperCase();
+      label = `${prefix}${Number(ch[2]) + 1}`;
+      category = 'debug';
+    } else if (mapped.port.includes('uart')) {
+      category = 'uart';
+    }
     return { ...mapped, label, category };
   }
   if (groundPins.has(number)) return { header, pin: number, label: 'GND', category: 'ground' };
@@ -55,7 +58,7 @@ function renderConnectors() {
   for (const header of ['J3', 'J4']) {
     const card = document.createElement('article'); card.className = 'connector-card';
     const heading = document.createElement('div'); heading.className = 'connector-heading';
-    heading.innerHTML = `<h2 class="header-id">${header}</h2><p>${header === 'J3' ? 'SWD · SWO · UART0 · UART1' : 'SWD · GPIO'}</p><small>2 × 12</small>`;
+    heading.innerHTML = `<h2 class="header-id">${header}</h2><p>${header === 'J3' ? '3× SWD · UART0 · UART1' : 'AUXILIARY GPIO'}</p><small>2 × 12</small>`;
     card.append(heading);
     const scroller = document.createElement('div'); scroller.className = 'connector-scroll';
     scroller.setAttribute('tabindex', '0'); scroller.setAttribute('aria-label', `${header} connector, scroll horizontally`);
@@ -96,7 +99,7 @@ function inspect(pin) {
   const heading = document.createElement('div'), title = document.createElement('h2'), description = document.createElement('p');
   title.textContent = `${pin.header} · Pin ${pin.pin} · ${pin.label}`;
   description.className = 'muted';
-  const descriptions = { ground: 'Ground', power: '3.3 V supply', unused: 'Not assigned in the current FPGA design', trace: 'Trace input', debug: 'Debug interface', uart: pin.name?.endsWith('_tx') ? 'Serial output' : 'Serial input', gpio: 'General-purpose I/O' };
+  const descriptions = { ground: 'Ground', power: '3.3 V supply', unused: 'Not assigned in the current FPGA design', debug: 'Debug interface', uart: pin.name?.endsWith('_tx') ? 'Serial output' : 'Serial input', gpio: 'General-purpose I/O' };
   description.textContent = descriptions[pin.category]; heading.append(title, description); panel.append(heading);
   const config = state.pins[pin.name];
   if (pin.fpga) {
@@ -104,9 +107,9 @@ function inspect(pin) {
     definitionList(details, [['FPGA pad', pin.fpga], ['Direction', config?.shared_swd ? 'SWD' : config?.direction === 'out' ? 'Output' : config?.direction === 'in' ? 'Input' : '—'], ['Level', config?.current_val === 0 ? 'Low' : config?.current_val === 1 ? 'High' : '—']]);
     panel.append(details);
   }
-  if (config && pin.category !== 'trace' && ((!config.shared_swd && config.direction === 'out') || ['target_nrst', 'io7'].includes(pin.name))) {
+  if (config && ((!config.shared_swd && config.direction === 'out') || ['nrst0', 'nrst1', 'nrst2', 'target_nrst'].includes(pin.name))) {
     const controls = document.createElement('div'); controls.className = 'inspector-controls';
-    const reset = ['target_nrst', 'io7'].includes(pin.name);
+    const reset = ['nrst0', 'nrst1', 'nrst2', 'target_nrst'].includes(pin.name);
     if (!reset) {
       for (const [text, val] of [['Low', 0], ['High', 1]]) {
         const button = document.createElement('button'); button.className = 'button'; button.textContent = text;
@@ -127,19 +130,35 @@ function snapshot(name) {
   const item = state.metrics[name];
   return item && Number.isFinite(item.age_seconds) && item.age_seconds <= 5 ? item.metrics : null;
 }
+function formatClock(pod) {
+  return pod?.clock_hz ? `${(pod.clock_hz / 1e6).toFixed(2)} MHz` : '—';
+}
 function renderMetrics() {
-  const pod = snapshot('pod1'), uart = snapshot('uart'), swo = pod?.swo;
+  const pods = [snapshot('pod1'), snapshot('pod2'), snapshot('pod3')], uart = snapshot('uart');
+  const [pod1, pod2, pod3] = pods;
+  const activeCount = pods.filter(p => p?.active).length;
   const fpga = state.status.fpga_state === 'operating' ? 'Ready' : state.status.fpga_state === 'unknown' ? '—' : state.status.fpga_state || '—';
-  const clock = pod?.clock_hz ? `${(pod.clock_hz / 1e6).toFixed(2)} MHz` : '—';
+  const d3Mode = state.status.d3_led || 'idle';
   $('fabric-value').textContent = fpga;
-  $('clock-value').textContent = clock;
-  $('buffer-value').textContent = swo ? `${formatNumber(swo.buffered)} B` : '—';
-  $('loss-value').textContent = swo ? formatNumber(swo.hardware_dropped + swo.software_dropped) : '—';
-  $('telemetry-state').textContent = pod || uart ? 'Updated every 3 seconds' : 'No recent data';
-  definitionList($('device-details'), [['FPGA', fpga], ['SWD clock', clock], ['Debug port', pod ? (pod.active ? 'Connected' : 'Idle') : '—'], ['FPGA ABI', state.status.abi_ready ? String(state.status.required_abi) : '—']]);
-  definitionList($('swo-details'), [['Received', swo ? `${formatNumber(swo.received)} B` : '—'], ['Buffered', swo ? `${formatNumber(swo.buffered)} B` : '—'], ['Dropped', swo ? formatNumber(swo.hardware_dropped + swo.software_dropped) : '—'], ['Framing errors', swo ? formatNumber(swo.framing_errors) : '—']]);
+  $('clock-value').textContent = formatClock(pod1);
+  $('swd2-value').textContent = formatClock(pod2);
+  $('swd3-value').textContent = formatClock(pod3);
+  $('uart-led-value').textContent = d3Mode === 'idle' ? 'Idle' : d3Mode.toUpperCase().replace('_', '+');
+  $('telemetry-state').textContent = pods.some(Boolean) || uart ? 'Updated every 3 seconds' : 'No recent data';
+  definitionList($('device-details'), [['FPGA', fpga], ['FPGA ABI', state.status.abi_ready ? String(state.status.required_abi) : '—'], ['D3 UART LED', d3Mode], ['Active SWD', `${activeCount} / 3`]]);
+  $('swd-summary').replaceChildren();
+  const busIds = ['1-1 (P16·P15·T14)', '1-2 (T15·R18·T10)', '1-3 (M14·M15·T17)'];
+  for (let i = 0; i < 3; i++) {
+    const p = pods[i], row = document.createElement('tr');
+    const stateLabel = p ? (p.active ? 'Connected' : 'Idle') : '—';
+    const xferLabel = p && Number.isFinite(p.swd_attempts) ? formatNumber(p.swd_attempts) : '—';
+    for (const value of [`SWD${i + 1}`, busIds[i], stateLabel, formatClock(p), xferLabel]) {
+      const cell = document.createElement('td'); cell.textContent = value; row.append(cell);
+    }
+    $('swd-summary').append(row);
+  }
   $('uart-summary').replaceChildren();
-  const backends = { kernel_tty: 'Linux TTY', kernel_tty_irq: 'UARTLite · IRQ', mmio_polling: 'MMIO · polling' };
+  const backends = { kernel_tty: 'Linux TTY', kernel_tty_irq: 'UARTLite · IRQ', fpga_uart_irq: 'FPGA UART · IRQ', mmio_polling: 'MMIO · polling' };
   for (const channel of ['uart0', 'uart1']) {
     const item = uart?.[channel], row = document.createElement('tr');
     const errorKeys = ['errors', 'hardware_overruns', 'kernel_buffer_overruns', 'framing_errors', 'parity_errors'];

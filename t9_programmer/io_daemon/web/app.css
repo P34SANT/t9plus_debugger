@@ -75,7 +75,6 @@ main { padding-top: 28px; padding-bottom: 20px; }
 .pin-name { font-size: 10px; font-weight: 600; color: var(--pin-color); white-space: nowrap; }
 .pin-pad { font-size: 10px; color: #747b84; line-height: 1; }
 .debug { --pin-color: #0969da; --pin-bg: #edf5ff; }
-.trace { --pin-color: #8250df; --pin-bg: #f6f0ff; }
 .uart { --pin-color: #9a6700; --pin-bg: #fff8e7; }
 .gpio { --pin-color: #475366; --pin-bg: #fff; }
 .power { --pin-color: #bc3545; --pin-bg: #fff0f1; }

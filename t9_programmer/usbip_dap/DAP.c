@@ -32,7 +32,6 @@
 #include <stdbool.h>
 #include "DAP_config.h"
 #include "DAP.h"
-#include "swo_capture.h"
 #include "../common/swd_backend.h"
 #include "dap_validate.h"
 
@@ -202,26 +201,8 @@ static const struct
 #ifdef DAP_CONFIG_VENDOR_STR
   { DAP_INFO_VENDOR,        DAP_CONFIG_VENDOR_STR },
 #endif
-#ifdef DAP_CONFIG_PRODUCT_STR
-  { DAP_INFO_PRODUCT,       DAP_CONFIG_PRODUCT_STR },
-#endif
-#ifdef DAP_CONFIG_SER_NUM_STR
-  { DAP_INFO_SER_NUM,       DAP_CONFIG_SER_NUM_STR },
-#endif
 #ifdef DAP_CONFIG_CMSIS_DAP_VER_STR
   { DAP_INFO_CMSIS_DAP_VER, DAP_CONFIG_CMSIS_DAP_VER_STR },
-#endif
-#ifdef DAP_CONFIG_DEVICE_VENDOR_STR
-  { DAP_INFO_DEVICE_VENDOR, DAP_CONFIG_DEVICE_VENDOR_STR },
-#endif
-#ifdef DAP_CONFIG_DEVICE_NAME_STR
-  { DAP_INFO_DEVICE_NAME,   DAP_CONFIG_DEVICE_NAME_STR },
-#endif
-#ifdef DAP_CONFIG_BOARD_VENDOR_STR
-  { DAP_INFO_BOARD_VENDOR,  DAP_CONFIG_BOARD_VENDOR_STR },
-#endif
-#ifdef DAP_CONFIG_BOARD_NAME_STR
-  { DAP_INFO_BOARD_NAME,    DAP_CONFIG_BOARD_NAME_STR },
 #endif
 #ifdef DAP_CONFIG_FW_VER_STR
   { DAP_INFO_FW_VER,        DAP_CONFIG_FW_VER_STR },
@@ -229,6 +210,22 @@ static const struct
 };
 
 /*- Variables ---------------------------------------------------------------*/
+volatile uint32_t *swd_hw_mem = NULL;
+bool swd_hw_available = false;
+uint32_t dap_hw_base = SWD_HW_BASE_POD0;
+const char *dap_product_str = DAP_CONFIG_PRODUCT_STR;
+const char *dap_serial_str = DAP_CONFIG_SER_NUM_STR;
+static int dap_pod_index = 0;
+
+void dap_configure_pod(const dap_pod_config *cfg)
+{
+  if (!cfg) return;
+  dap_pod_index = cfg->index;
+  dap_hw_base = cfg->hw_base ? cfg->hw_base : SWD_HW_BASE_POD0;
+  dap_product_str = cfg->product_str ? cfg->product_str : DAP_CONFIG_PRODUCT_STR;
+  dap_serial_str = cfg->serial_str ? cfg->serial_str : DAP_CONFIG_SER_NUM_STR;
+}
+
 static int dap_port;
 static volatile bool dap_abort;
 static uint32_t dap_match_mask;
@@ -238,10 +235,6 @@ static int dap_match_retry_count;
 static int dap_clock_delay;
 struct timespec dap_last_prog_ts = {0, 0};
 
-// SWO Trace state (backed by axi_swo_engine @ 0x43C20000)
-static bool swo_active;            // Capture running
-static uint8_t swo_transport;      // 0=none, 1=SWO_Data command
-static uint8_t swo_mode;           // 0=off, 1=UART
 static struct {
   uint64_t commands, attempts, waits, faults, errors, max_command_ns;
   uint32_t clock_hz;
@@ -362,14 +355,24 @@ static inline uint32_t dap_parity(uint32_t value)
 }
 
 //-----------------------------------------------------------------------------
+static int dap_hw_idle_cycles(void)
+{
+  /* Out of reset a target CPU/AHB clock (e.g. STM32 16 MHz HSI) can be slower
+   * than SWCLK, so scale clocked idle cycles to >= 1250 ns for clean CDC settle. */
+  uint64_t hz = metrics.clock_hz ? metrics.clock_hz : 1000000u;
+  int min_idle = (int)((1250ULL * hz + 999999999ULL) / 1000000000ULL);
+  if (min_idle < 8)
+    min_idle = 8;
+  int idle = (dap_idle_cycles < min_idle) ? min_idle : dap_idle_cycles;
+  return (idle > 31) ? 31 : idle;
+}
+
+//-----------------------------------------------------------------------------
 static int dap_swd_operation(int req, uint32_t *data)
 {
   if (swd_hw_available && swd_hw_mem)
   {
-    int idle = dap_idle_cycles;
-    if (swd_hw_mem[SWD_REG_ID / 4] == 0x53574401 && idle < 8) idle = 8;
-    if (idle > 31) idle = 31;
-    return swd_hw_transfer(swd_hw_mem, req, data, idle,
+    return swd_hw_transfer(swd_hw_mem, req, data, dap_hw_idle_cycles(),
                            dap_swd_turnaround, dap_swd_data_phase);
   }
 
@@ -643,22 +646,21 @@ static void dap_setup_clock(int freq)
   if (freq <= 0)
     freq = 1000000;
   if (freq > 25000000)
-    freq = 25000000; // Cap at 25 MHz for cable safety
+    freq = 25000000; // Synchronous half-period floor at 100 MHz fabric clock (div >= 1)
+
+  int div = ((100000000 + 2 * freq - 1) / (2 * freq)) - 1;
+  if (div < 1) div = 1;       // Max 25 MHz
+  if (div > 65535) div = 65535;
+  metrics.clock_hz = 100000000u / (2u * (uint32_t)(div + 1));
 
   if (swd_hw_available && swd_hw_mem) {
-    // Dynamic hardware clock scaling:
-    // F_SWCLK = 100MHz / (2 * (div + 1))
-    int div = ((100000000 + 2 * freq - 1) / (2 * freq)) - 1;
-    if (div < 1) div = 1;       // Max 25 MHz
-    if (div > 65535) div = 65535;
-    swd_hw_mem[SWD_REG_CLK_DIV / 4] = div;
-    metrics.clock_hz = 100000000u / (2 * (div + 1));
+    swd_hw_mem[SWD_REG_CLK_DIV / 4] = (uint32_t)div;
   }
 
   int sw_freq = (freq > 2000000) ? 2000000 : freq;
   dap_clock_delay = (DAP_CONFIG_DELAY_CONSTANT * 1000) / sw_freq;
   if (dap_clock_delay < 150000)
-    dap_clock_delay = 150000; // Minimum delay for signal settling on Zynq EMIO (verified with target STM32)
+    dap_clock_delay = 150000;
 
   dap_swj_run     = dap_swj_run_slow;
   dap_swd_write   = dap_swd_write_slow;
@@ -866,15 +868,8 @@ static void dap_info(void)
 #ifdef DAP_CONFIG_ENABLE_JTAG
     cap |= DAP_CAP_JTAG;
 #endif
-    if (swo_hw_available)
-      cap |= DAP_CAP_SWO_UART;
     dap_resp_add_byte(1);
     dap_resp_add_byte(cap);
-  }
-  else if (DAP_INFO_SWO_BUF_SIZE == index)
-  {
-    dap_resp_add_byte(4);
-    dap_resp_add_word(swo_hw_available ? SWO_FIFO_SIZE : 0);
   }
   else if (DAP_INFO_PACKET_COUNT == index)
   {
@@ -889,22 +884,26 @@ static void dap_info(void)
   }
   else
   {
-    dap_resp_add_byte(0); // Size placeholder
-
-    for (int i = 0; i < ARRAY_SIZE(dap_info_strings); i++)
-    {
-      if (dap_info_strings[i].id == index)
-      {
-        const char *str = dap_info_strings[i].str;
-
-        while (*str)
-          dap_resp_add_byte(*str++);
-        dap_resp_add_byte(0);
-
-        dap_resp_set_byte(1, dap_resp_ptr-2);
-
-        break;
+    const char *str = NULL;
+    if (index == DAP_INFO_PRODUCT)
+      str = dap_product_str;
+    else if (index == DAP_INFO_SER_NUM)
+      str = dap_serial_str;
+    else {
+      for (int i = 0; i < ARRAY_SIZE(dap_info_strings); i++) {
+        if (dap_info_strings[i].id == index) {
+          str = dap_info_strings[i].str;
+          break;
+        }
       }
+    }
+
+    dap_resp_add_byte(0); // Size placeholder
+    if (str) {
+      while (*str)
+        dap_resp_add_byte(*str++);
+      dap_resp_add_byte(0);
+      dap_resp_set_byte(1, dap_resp_ptr - 2);
     }
   }
 }
@@ -1239,12 +1238,6 @@ static void dap_swj_pins(void)
   int select = dap_req_get_byte();
   int wait   = dap_req_get_word();
 
-  if (select & (DAP_SWJ_SWCLK_TCK | DAP_SWJ_SWDIO_TMS)) {
-    if (swd_hw_available && swd_hw_mem) {
-      swd_hw_mem[SWD_REG_CTRL / 4] &= ~(1 << 15); // Temporarily release pin mux to EMIO
-    }
-  }
-
   if (select & DAP_SWJ_SWCLK_TCK)
     DAP_CONFIG_SWCLK_TCK_write(value & DAP_SWJ_SWCLK_TCK);
 
@@ -1317,200 +1310,39 @@ static void dap_swj_sequence(void)
   dap_resp_add_byte(DAP_OK);
 }
 
-//-----------------------------------------------------------------------------
-// SWO Trace Engine (axi_swo_engine.v @ 0x43C20000)
-//-----------------------------------------------------------------------------
-
-static void dap_swo_transport(void)
+/* Called even when USB/IP is only carrying CDC traffic or waiting for packets. */
+void dap_activity_poll(void)
 {
-  int transport = dap_req_get_byte(); // 0=none, 1=SWO_Data command, 2=stream endpoint
-  if (dap_buf_error || swo_active || transport > 1)
-  {
-    dap_resp_add_byte(DAP_ERROR);
-    return;
-  }
-  swo_transport = transport;
-  dap_resp_add_byte(DAP_OK);
-}
-
-//-----------------------------------------------------------------------------
-static void dap_swo_mode(void)
-{
-  int mode = dap_req_get_byte(); // 0=off, 1=UART, 2=Manchester
-
-  if (dap_buf_error || !swo_hw_available || !swo_hw_mem)
-  {
-    dap_resp_add_byte(DAP_ERROR);
-    return;
-  }
-
-  if (mode == 1) // UART (NRZ) - hardware supports this
-  {
-    swo_capture_stop();
-    swo_active = false;
-    swo_mode = 1;
-    dap_resp_add_byte(DAP_OK);
-  }
-  else if (mode == 0) // Off
-  {
-    swo_capture_stop();
-    swo_active = false;
-    swo_mode = 0;
-    dap_resp_add_byte(DAP_OK);
-  }
-  else // Manchester unsupported
-  {
-    dap_resp_add_byte(DAP_ERROR);
-  }
-}
-
-//-----------------------------------------------------------------------------
-static void dap_swo_baudrate(void)
-{
-  uint32_t baud = dap_req_get_word();
-  uint32_t actual = 0;
-
-  if (dap_buf_error || !baud || !swo_hw_available || !swo_hw_mem)
-  {
-    dap_resp_add_word(0);
-    return;
-  }
-
-  if (swo_active) { dap_resp_add_word(0); return; }
-  uint32_t div = (uint32_t)(((uint64_t)SWO_FPGA_CLOCK + baud / 2) / baud);
-  if (div < 10)       div = 10;      // Max ~10 Mbps
-  if (div > 10416)    div = 10416;   // Min ~9600 baud
-  swo_hw_mem[SWO_REG_CLK_DIV / 4] = div;
-  actual = SWO_FPGA_CLOCK / div;
-
-  dap_resp_add_word(actual);
-}
-
-//-----------------------------------------------------------------------------
-static void dap_swo_control(void)
-{
-  int control = dap_req_get_byte(); // 0=stop, 1=start
-
-  if (dap_buf_error || !swo_hw_available || !swo_hw_mem)
-  {
-    dap_resp_add_byte(DAP_ERROR);
-    return;
-  }
-
-  if (control == 1) // START
-  {
-    if (dap_buf_error || swo_mode != 1 || swo_transport != 1 ||
-        zynq_swo_release_pin() != 0)
-    {
-      dap_resp_add_byte(DAP_ERROR);
-      return;
-    }
-    if (swo_active)
-    {
-      dap_resp_add_byte(DAP_OK);
-      return;
-    }
-    // Reset the received-bytes counter via flush, then enable capture
-    swo_capture_start();
-    swo_active = true;
-  }
-  else if (control == 0) // STOP
-  {
-    swo_capture_stop();
-    swo_active = false;
-  }
+  if (dap_port != DAP_PORT_DISABLED)
+    dap_activity_blink();
   else
-  {
-    dap_resp_add_byte(DAP_ERROR);
-    return;
-  }
-
-  dap_resp_add_byte(DAP_OK);
-}
-
-//-----------------------------------------------------------------------------
-static void dap_swo_status(void)
-{
-  swo_capture_stats stats;
-  swo_capture_snapshot(&stats);
-  dap_resp_add_byte(stats.status);
-  dap_resp_add_word(stats.buffered);
-}
-
-//-----------------------------------------------------------------------------
-static void dap_swo_ext_status(void)
-{
-  // Request bits select status (0) and 32-bit count (1).
-  // Timestamp capture is not advertised or supported.
-  uint8_t fields = dap_req_get_byte();
-
-  swo_capture_stats stats;
-  swo_capture_snapshot(&stats);
-  if (fields & 1) dap_resp_add_byte(stats.status);
-  if (fields & 2) dap_resp_add_word(stats.buffered);
-}
-
-//-----------------------------------------------------------------------------
-static void dap_swo_data(void)
-{
-  uint16_t max_count = dap_req_get_half(); // Max bytes host accepts
-  if (dap_buf_error || dap_resp_size - dap_resp_ptr < 3) return;
-  size_t space = dap_resp_size - dap_resp_ptr - 3;
-  if (space > max_count) space = max_count;
-  size_t start = dap_resp_ptr;
-  size_t num = swo_transport == 1 ?
-      swo_capture_read(dap_resp_buf + start + 3, space) : 0;
-  swo_capture_stats stats;
-  swo_capture_snapshot(&stats);
-  dap_resp_add_byte(stats.status);
-  dap_resp_add_half(num);
-  dap_resp_ptr += num;
-}
-
-//-----------------------------------------------------------------------------
-// Background poll hook: reserved for FIFO drain (hardware FIFO handled on demand)
-void dap_swo_poll(void)
-{
-  /* Drain runs independently in swo_capture.c, including during SWD waits. */
+    dap_activity_idle();
 }
 
 void dap_session_close(void)
 {
-  swo_capture_shutdown();
-  swo_active = false;
-  swo_mode = swo_transport = 0;
+  DAP_CONFIG_nRESET_write(1);
   dap_port = DAP_PORT_DISABLED;
   DAP_CONFIG_DISCONNECT();
 }
 
 void dap_write_stats(FILE *file)
 {
-  swo_capture_stats stats;
-  swo_capture_snapshot(&stats);
-  fprintf(file, "{\"schema\":1,\"active\":%s,\"clock_hz\":%u,"
+  fprintf(file, "{\"schema\":2,\"pod\":%d,\"product\":\"%s\",\"serial\":\"%s\","
+          "\"active\":%s,\"clock_hz\":%u,"
           "\"commands\":%llu,\"swd_attempts\":%llu,\"waits\":%llu,"
-          "\"faults\":%llu,\"errors\":%llu,\"max_command_us\":%llu,"
-          "\"swo\":{\"buffered\":%u,\"high_water\":%u,\"hardware_high_water\":%u,"
-          "\"received\":%llu,\"software_dropped\":%llu,\"hardware_dropped\":%u,"
-          "\"framing_errors\":%u,\"status\":%u}}\n",
+          "\"faults\":%llu,\"errors\":%llu,\"max_command_us\":%llu}\n",
+          dap_pod_index + 1, dap_product_str, dap_serial_str,
           dap_port ? "true" : "false", metrics.clock_hz,
           (unsigned long long)metrics.commands, (unsigned long long)metrics.attempts,
           (unsigned long long)metrics.waits, (unsigned long long)metrics.faults,
-          (unsigned long long)metrics.errors, (unsigned long long)(metrics.max_command_ns / 1000),
-          stats.buffered, stats.high_water, stats.hardware_high_water,
-          (unsigned long long)stats.received, (unsigned long long)stats.software_dropped,
-          stats.hardware_dropped, stats.framing_errors, stats.status);
+          (unsigned long long)metrics.errors, (unsigned long long)(metrics.max_command_ns / 1000));
 }
 
 //-----------------------------------------------------------------------------
 static void dap_swd_configure(void)
 {
   int data = dap_req_get_byte();
-  if (swd_hw_available && swd_hw_mem &&
-      swd_hw_mem[SWD_REG_ID / 4] == 0x53574401 && (data & 7)) {
-    dap_resp_add_byte(DAP_ERROR); /* Legacy RTL cannot implement this configuration. */
-    return;
-  }
 
   dap_swd_turnaround = (data & 3) + 1;
   dap_swd_data_phase = (data & 4) ? 1 : 0;
@@ -1584,7 +1416,8 @@ static void dap_swd_sequence(void)
     }
   }
 
-  DAP_CONFIG_SWDIO_TMS_out();
+  if (!(swd_hw_available && swd_hw_mem))
+    DAP_CONFIG_SWDIO_TMS_out();
 }
 
 //-----------------------------------------------------------------------------
@@ -1709,6 +1542,7 @@ static void dap_jtag_idcode(void)
 //-----------------------------------------------------------------------------
 void dap_init(void)
 {
+  memset(&dap_last_prog_ts, 0, sizeof(dap_last_prog_ts));
   memset(&metrics, 0, sizeof(metrics));
   dap_port              = DAP_PORT_DISABLED;
   dap_abort             = false;
@@ -1726,11 +1560,6 @@ void dap_init(void)
 
   DAP_CONFIG_SETUP();
   dap_setup_clock(DAP_CONFIG_DEFAULT_CLOCK);
-  swo_active = false;
-  swo_mode = swo_transport = 0;
-  if (swo_hw_available &&
-      swo_capture_init(swo_hw_mem, swo_hw_mem[SWO_REG_ID / 4] & 0xFF) != 0)
-    swo_hw_available = false;
 }
 
 //-----------------------------------------------------------------------------
@@ -1778,13 +1607,6 @@ int dap_process_request(uint8_t *req, int req_size, uint8_t *resp, int resp_size
     { ID_DAP_SWJ_SEQUENCE,		dap_swj_sequence },
     { ID_DAP_SWD_CONFIGURE,		dap_swd_configure },
     { ID_DAP_SWD_SEQUENCE,		dap_swd_sequence },
-    { ID_DAP_SWO_TRANSPORT,		dap_swo_transport },
-    { ID_DAP_SWO_MODE,			dap_swo_mode },
-    { ID_DAP_SWO_BAUDRATE,		dap_swo_baudrate },
-    { ID_DAP_SWO_CONTROL,		dap_swo_control },
-    { ID_DAP_SWO_STATUS,		dap_swo_status },
-    { ID_DAP_SWO_EXT_STATUS,		dap_swo_ext_status },
-    { ID_DAP_SWO_DATA,			dap_swo_data },
     { ID_DAP_JTAG_SEQUENCE,		dap_jtag_sequence },
     { ID_DAP_JTAG_CONFIGURE,		dap_jtag_configure },
     { ID_DAP_JTAG_IDCODE,		dap_jtag_idcode },

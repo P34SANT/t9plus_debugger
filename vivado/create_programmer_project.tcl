@@ -1,5 +1,5 @@
 #
-# create_programmer_project.tcl - Antminer T9+ STM32 SWD Programmer & Dual UART Devboard
+# create_programmer_project.tcl - Antminer T9+ Triple SWD Programmer & Dual UART Devboard (ABI 4)
 # Target SoC: Xilinx Zynq-7000 XC7Z010-1CLG400C
 #
 
@@ -16,8 +16,9 @@ set_property default_lib work [current_project]
 
 # Add Verilog RTL modules before BD creation so module reference works
 add_files -norecurse [file normalize [file join $script_dir "axi_swd_engine.v"]]
+add_files -norecurse [file normalize [file join $script_dir "axi_uart_engine.v"]]
 add_files -norecurse [file normalize [file join $script_dir "axil_register_slave.v"]]
-add_files -norecurse [file normalize [file join $script_dir "axi_swo_engine.v"]]
+add_files -norecurse [file normalize [file join $script_dir "plink_status_leds.v"]]
 update_compile_order -fileset sources_1
 
 # ----------------------------------------------------------------------------
@@ -79,33 +80,36 @@ set axi_ic  [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_interconnect ps7_0_
 set_property -dict [list CONFIG.NUM_MI {5} CONFIG.NUM_SI {1}] $axi_ic
 
 # ----------------------------------------------------------------------------
-# Instantiate AXI UARTLite for Secondary Target UART (Base 0x42C00000)
+# Instantiate Programmable-Baud BRAM-FIFO UART Engine for Secondary UART1 (Base 0x42C00000)
 # ----------------------------------------------------------------------------
-puts "==> Instantiating AXI UARTLite for Secondary Target UART..."
-set axi_uart [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_uartlite axi_uartlite_0]
-set_property -dict [list CONFIG.C_BAUDRATE {115200}] $axi_uart
+puts "==> Instantiating Programmable BRAM-FIFO AXI UART1 Engine (0x42C00000)..."
+set axi_uart [create_bd_cell -type module -reference axi_uart_engine axi_uart_1]
 
 # ----------------------------------------------------------------------------
-# Instantiate AXI GPIO for Status & Diagnostic (Base 0x41200000)
+# Instantiate AXI GPIO with Interrupt-on-Change for UART/SWD Status (Base 0x41200000)
 # ----------------------------------------------------------------------------
-puts "==> Instantiating AXI GPIO for Status & Diagnostic..."
+puts "==> Instantiating AXI GPIO for Status & Activity (Interrupt Enabled)..."
 set axi_gpio [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio axi_gpio_0]
-set_property -dict [list CONFIG.C_GPIO_WIDTH {8} CONFIG.C_ALL_OUTPUTS {0} CONFIG.C_IS_DUAL {0}] $axi_gpio
+set_property -dict [list CONFIG.C_GPIO_WIDTH {8} CONFIG.C_ALL_INPUTS {1} CONFIG.C_ALL_OUTPUTS {0} CONFIG.C_IS_DUAL {0} CONFIG.C_INTERRUPT_PRESENT {1}] $axi_gpio
+
+# 5-bit Interrupt Concatenation -> PS7 IRQ_F2P[4:0] (GIC SPI 29..33)
+set irq_concat [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconcat irq_concat_0]
+set_property -dict [list CONFIG.NUM_PORTS {5}] $irq_concat
 
 # ----------------------------------------------------------------------------
-# Instantiate Dual Hardware SWD Engines (Engine 0: 0x43C00000, Engine 1: 0x43C10000)
+# Instantiate Triple Hardware SWD Engines:
+#   Engine 0: 0x43C00000 (SWD1: P16/P15/T14)
+#   Engine 1: 0x43C10000 (SWD2: T15/R18/T10)
+#   Engine 2: 0x43C20000 (SWD3: M14/M15/T17)
 # ----------------------------------------------------------------------------
-puts "==> Instantiating Primary Hardware SWD Engine 0 (axi_swd_engine @ 0x43C00000)..."
+puts "==> Instantiating Hardware SWD Engine 0 (axi_swd_0 @ 0x43C00000)..."
 set axi_swd_0 [create_bd_cell -type module -reference axi_swd_engine axi_swd_0]
 
-puts "==> Instantiating Secondary Hardware SWD Engine 1 (axi_swd_engine @ 0x43C10000)..."
+puts "==> Instantiating Hardware SWD Engine 1 (axi_swd_1 @ 0x43C10000)..."
 set axi_swd_1 [create_bd_cell -type module -reference axi_swd_engine axi_swd_1]
 
-# ----------------------------------------------------------------------------
-# Instantiate Hardware SWO Trace Engine (axi_swo_engine @ 0x43C20000)
-# ----------------------------------------------------------------------------
-puts "==> Instantiating Hardware SWO Trace Engine (axi_swo_engine @ 0x43C20000)..."
-set axi_swo_0 [create_bd_cell -type module -reference axi_swo_engine axi_swo_0]
+puts "==> Instantiating Hardware SWD Engine 2 (axi_swd_2 @ 0x43C20000)..."
+set axi_swd_2 [create_bd_cell -type module -reference axi_swd_engine axi_swd_2]
 
 # ----------------------------------------------------------------------------
 # Connect Clocks and Resets
@@ -121,11 +125,11 @@ connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] \
                [get_bd_pins ps7_0_axi_periph/M02_ACLK] \
                [get_bd_pins ps7_0_axi_periph/M03_ACLK] \
                [get_bd_pins ps7_0_axi_periph/M04_ACLK] \
-               [get_bd_pins axi_uartlite_0/s_axi_aclk] \
+               [get_bd_pins axi_uart_1/s_axi_aclk] \
                [get_bd_pins axi_gpio_0/s_axi_aclk] \
                [get_bd_pins axi_swd_0/s_axi_aclk] \
                [get_bd_pins axi_swd_1/s_axi_aclk] \
-               [get_bd_pins axi_swo_0/s_axi_aclk]
+               [get_bd_pins axi_swd_2/s_axi_aclk]
 
 connect_bd_net [get_bd_pins processing_system7_0/FCLK_RESET0_N] [get_bd_pins rst_ps7_0_100M/ext_reset_in]
 
@@ -137,28 +141,28 @@ connect_bd_net [get_bd_pins rst_ps7_0_100M/peripheral_aresetn] \
                [get_bd_pins ps7_0_axi_periph/M02_ARESETN] \
                [get_bd_pins ps7_0_axi_periph/M03_ARESETN] \
                [get_bd_pins ps7_0_axi_periph/M04_ARESETN] \
-               [get_bd_pins axi_uartlite_0/s_axi_aresetn] \
+               [get_bd_pins axi_uart_1/s_axi_aresetn] \
                [get_bd_pins axi_gpio_0/s_axi_aresetn] \
                [get_bd_pins axi_swd_0/s_axi_aresetn] \
                [get_bd_pins axi_swd_1/s_axi_aresetn] \
-               [get_bd_pins axi_swo_0/s_axi_aresetn]
+               [get_bd_pins axi_swd_2/s_axi_aresetn]
 
 # Connect AXI GP0 -> Interconnect -> Slaves
 connect_bd_intf_net [get_bd_intf_pins processing_system7_0/M_AXI_GP0] [get_bd_intf_pins ps7_0_axi_periph/S00_AXI]
 connect_bd_intf_net [get_bd_intf_pins ps7_0_axi_periph/M00_AXI] [get_bd_intf_pins axi_gpio_0/S_AXI]
-connect_bd_intf_net [get_bd_intf_pins ps7_0_axi_periph/M01_AXI] [get_bd_intf_pins axi_uartlite_0/S_AXI]
+connect_bd_intf_net [get_bd_intf_pins ps7_0_axi_periph/M01_AXI] [get_bd_intf_pins axi_uart_1/s_axi]
 connect_bd_intf_net [get_bd_intf_pins ps7_0_axi_periph/M02_AXI] [get_bd_intf_pins axi_swd_0/s_axi]
 connect_bd_intf_net [get_bd_intf_pins ps7_0_axi_periph/M03_AXI] [get_bd_intf_pins axi_swd_1/s_axi]
-connect_bd_intf_net [get_bd_intf_pins ps7_0_axi_periph/M04_AXI] [get_bd_intf_pins axi_swo_0/s_axi]
+connect_bd_intf_net [get_bd_intf_pins ps7_0_axi_periph/M04_AXI] [get_bd_intf_pins axi_swd_2/s_axi]
 
 # Assign Memory Addresses
 assign_bd_address [get_bd_addr_segs {axi_gpio_0/S_AXI/Reg }]
 set_property offset 0x41200000 [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_gpio_0_Reg}]
 set_property range 64K [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_gpio_0_Reg}]
 
-assign_bd_address [get_bd_addr_segs {axi_uartlite_0/S_AXI/Reg }]
-set_property offset 0x42C00000 [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_uartlite_0_Reg}]
-set_property range 64K [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_uartlite_0_Reg}]
+assign_bd_address [get_bd_addr_segs {axi_uart_1/s_axi/reg0 }]
+set_property offset 0x42C00000 [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_uart_1_reg0}]
+set_property range 64K [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_uart_1_reg0}]
 
 assign_bd_address [get_bd_addr_segs {axi_swd_0/s_axi/reg0 }]
 set_property offset 0x43C00000 [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_swd_0_reg0}]
@@ -168,44 +172,51 @@ assign_bd_address [get_bd_addr_segs {axi_swd_1/s_axi/reg0 }]
 set_property offset 0x43C10000 [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_swd_1_reg0}]
 set_property range 64K [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_swd_1_reg0}]
 
-assign_bd_address [get_bd_addr_segs {axi_swo_0/s_axi/reg0 }]
-set_property offset 0x43C20000 [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_swo_0_reg0}]
-set_property range 64K [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_swo_0_reg0}]
+assign_bd_address [get_bd_addr_segs {axi_swd_2/s_axi/reg0 }]
+set_property offset 0x43C20000 [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_swd_2_reg0}]
+set_property range 64K [get_bd_addr_segs {processing_system7_0/Data/SEG_axi_swd_2_reg0}]
 
-# Make EMIO GPIO, PS UART0, AXI UART, SWD Engines, SWO Inputs, and Clock external
+# Export Clock, Reset, Status GPIO, SWD Engines, EMIO GPIO, and UARTs
 create_bd_port -dir O clk_100mhz
 connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] [get_bd_ports clk_100mhz]
 
-create_bd_port -dir I swo_in_0
-create_bd_port -dir I swo_in_1
-connect_bd_net [get_bd_pins axi_swo_0/swo_in_0] [get_bd_ports swo_in_0]
-connect_bd_net [get_bd_pins axi_swo_0/swo_in_1] [get_bd_ports swo_in_1]
+create_bd_port -dir O -type rst periph_aresetn
+connect_bd_net [get_bd_pins rst_ps7_0_100M/peripheral_aresetn] [get_bd_ports periph_aresetn]
 
-create_bd_port -dir O swd_hw_en_0
-create_bd_port -dir O swd_released_0
-connect_bd_net [get_bd_pins axi_swd_0/swd_released] [get_bd_ports swd_released_0]
-create_bd_port -dir O hw_swclk_o_0
-create_bd_port -dir O hw_swdio_o_0
-create_bd_port -dir O hw_swdio_t_0
-create_bd_port -dir I hw_swdio_i_0
-connect_bd_net [get_bd_pins axi_swd_0/swd_hw_en] [get_bd_ports swd_hw_en_0]
-connect_bd_net [get_bd_pins axi_swd_0/swclk_o]   [get_bd_ports hw_swclk_o_0]
-connect_bd_net [get_bd_pins axi_swd_0/swdio_o]   [get_bd_ports hw_swdio_o_0]
-connect_bd_net [get_bd_pins axi_swd_0/swdio_t]   [get_bd_ports hw_swdio_t_0]
-connect_bd_net [get_bd_pins axi_swd_0/swdio_i]   [get_bd_ports hw_swdio_i_0]
+create_bd_port -dir I -from 7 -to 0 status_gpio_i
+connect_bd_net [get_bd_pins axi_gpio_0/gpio_io_i] [get_bd_ports status_gpio_i]
 
-create_bd_port -dir O swd_hw_en_1
-create_bd_port -dir O swd_released_1
-connect_bd_net [get_bd_pins axi_swd_1/swd_released] [get_bd_ports swd_released_1]
-create_bd_port -dir O hw_swclk_o_1
-create_bd_port -dir O hw_swdio_o_1
-create_bd_port -dir O hw_swdio_t_1
-create_bd_port -dir I hw_swdio_i_1
-connect_bd_net [get_bd_pins axi_swd_1/swd_hw_en] [get_bd_ports swd_hw_en_1]
-connect_bd_net [get_bd_pins axi_swd_1/swclk_o]   [get_bd_ports hw_swclk_o_1]
-connect_bd_net [get_bd_pins axi_swd_1/swdio_o]   [get_bd_ports hw_swdio_o_1]
-connect_bd_net [get_bd_pins axi_swd_1/swdio_t]   [get_bd_ports hw_swdio_t_1]
-connect_bd_net [get_bd_pins axi_swd_1/swdio_i]   [get_bd_ports hw_swdio_i_1]
+proc export_swd_channel {idx cell} {
+    create_bd_port -dir O swd_hw_en_$idx
+    create_bd_port -dir O swd_released_$idx
+    create_bd_port -dir O hw_swclk_o_$idx
+    create_bd_port -dir I hw_swclk_i_$idx
+    create_bd_port -dir O hw_swdio_o_$idx
+    create_bd_port -dir O hw_swdio_t_$idx
+    create_bd_port -dir I hw_swdio_i_$idx
+    create_bd_port -dir O hw_nrst_t_$idx
+    create_bd_port -dir I hw_nrst_i_$idx
+    create_bd_port -dir O swd_act_pulse_$idx
+    create_bd_port -dir O swd_act_prog_$idx
+    create_bd_port -dir O swd_act_fault_$idx
+
+    connect_bd_net [get_bd_pins $cell/swd_hw_en]    [get_bd_ports swd_hw_en_$idx]
+    connect_bd_net [get_bd_pins $cell/swd_released] [get_bd_ports swd_released_$idx]
+    connect_bd_net [get_bd_pins $cell/swclk_o]      [get_bd_ports hw_swclk_o_$idx]
+    connect_bd_net [get_bd_pins $cell/swclk_i]      [get_bd_ports hw_swclk_i_$idx]
+    connect_bd_net [get_bd_pins $cell/swdio_o]      [get_bd_ports hw_swdio_o_$idx]
+    connect_bd_net [get_bd_pins $cell/swdio_t]      [get_bd_ports hw_swdio_t_$idx]
+    connect_bd_net [get_bd_pins $cell/swdio_i]      [get_bd_ports hw_swdio_i_$idx]
+    connect_bd_net [get_bd_pins $cell/nrst_t]       [get_bd_ports hw_nrst_t_$idx]
+    connect_bd_net [get_bd_pins $cell/nrst_i]       [get_bd_ports hw_nrst_i_$idx]
+    connect_bd_net [get_bd_pins $cell/act_pulse]    [get_bd_ports swd_act_pulse_$idx]
+    connect_bd_net [get_bd_pins $cell/act_prog]     [get_bd_ports swd_act_prog_$idx]
+    connect_bd_net [get_bd_pins $cell/act_fault]    [get_bd_ports swd_act_fault_$idx]
+}
+
+export_swd_channel 0 axi_swd_0
+export_swd_channel 1 axi_swd_1
+export_swd_channel 2 axi_swd_2
 
 create_bd_port -dir O -from 15 -to 0 emio_gpio_o
 create_bd_port -dir I -from 15 -to 0 emio_gpio_i
@@ -221,15 +232,23 @@ connect_bd_net [get_bd_pins processing_system7_0/UART0_RX] [get_bd_ports ps_uart
 
 create_bd_port -dir O pl_uart1_tx
 create_bd_port -dir I pl_uart1_rx
-connect_bd_net [get_bd_pins axi_uartlite_0/tx] [get_bd_ports pl_uart1_tx]
-connect_bd_net [get_bd_pins axi_uartlite_0/rx] [get_bd_ports pl_uart1_rx]
-connect_bd_net [get_bd_pins axi_uartlite_0/interrupt] [get_bd_pins processing_system7_0/IRQ_F2P]
+connect_bd_net [get_bd_pins axi_uart_1/uart_tx] [get_bd_ports pl_uart1_tx]
+connect_bd_net [get_bd_pins axi_uart_1/uart_rx] [get_bd_ports pl_uart1_rx]
+
+# Concatenate 5 IRQ lines -> Zynq PS7 IRQ_F2P[4:0] (GIC SPI 29..33)
+connect_bd_net [get_bd_pins axi_swd_0/irq_out]        [get_bd_pins irq_concat_0/In0]
+connect_bd_net [get_bd_pins axi_swd_1/irq_out]        [get_bd_pins irq_concat_0/In1]
+connect_bd_net [get_bd_pins axi_swd_2/irq_out]        [get_bd_pins irq_concat_0/In2]
+connect_bd_net [get_bd_pins axi_uart_1/irq_out]       [get_bd_pins irq_concat_0/In3]
+connect_bd_net [get_bd_pins axi_gpio_0/ip2intc_irpt]  [get_bd_pins irq_concat_0/In4]
+connect_bd_net [get_bd_pins irq_concat_0/dout]        [get_bd_pins processing_system7_0/IRQ_F2P]
 
 regenerate_bd_layout
 validate_bd_design
 save_bd_design
 
-puts "==> Generating Block Design Output Products..."
+puts "==> Generating Block Design Output Products (Global Mode)..."
+set_property synth_checkpoint_mode None [get_files "design_programmer.bd"]
 generate_target all [get_files "design_programmer.bd"]
 export_ip_user_files -of_objects [get_files "design_programmer.bd"] -no_script -sync -force -quiet
 

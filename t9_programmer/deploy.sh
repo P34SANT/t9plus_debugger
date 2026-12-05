@@ -14,27 +14,28 @@ mkdir -p /opt/plink/releases /run/plink /etc/plink /var/lib/plink/uploads
 chmod 700 /var/lib/plink/uploads
 if [[ -e "$DEST" ]]; then
     python3 "$DEST/scripts/release_manifest.py" verify --root "$DEST" --output "$DEST/release"
-    [[ -x "$DEST/t9_programmer/usbip_dap/t9-cmsis-dap" ]] || {
-        echo "Existing release is incomplete; inspect it before retrying." >&2
-        exit 1
-    }
+    for bin in t9-cmsis-dap t9-uart-bridge t9-io-daemon t9-io; do
+        [[ -x "$DEST/t9_programmer/bin/$bin" ]] || {
+            echo "Existing release missing $bin; inspect it before retrying." >&2
+            exit 1
+        }
+    done
 else
     mkdir "$DEST"
     cp -a scripts t9_programmer vivado constraints plink-tray hardware release "$DEST/"
+    rm -rf "$DEST/t9_programmer/plink-rs/target"
     chown -R root:root "$DEST"
     chmod -R go-w "$DEST"
-    # Build only a newly staged release; never rewrite an installed executable.
-    make -C "$DEST/t9_programmer/usbip_dap" clean all
-    chmod 755 "$DEST/t9_programmer/bin/t9-io" "$DEST/t9_programmer/bin/t9-reset"
+    chmod 755 "$DEST/t9_programmer/bin/"*
 fi
 # Verify before touching any running service.
 python3 "$DEST/scripts/release_manifest.py" verify --root "$DEST" --output "$DEST/release"
 PREVIOUS=$(readlink -f /opt/plink/current || true)
-SERVICES=(t9-cmsis-dap t9-uart-bridge t9-io-daemon t9-openocd plink-stlink t9-programmer)
+SERVICES=(t9-cmsis-dap plink-uartlite t9-uart-bridge t9-io-daemon t9-openocd plink-stlink t9-programmer)
 for service in "${SERVICES[@]}"; do
     if [[ $(systemctl show "$service" -p LoadState --value) != not-found ]]; then
         systemctl stop "$service"
-        case "$service" in t9-openocd|plink-stlink|t9-programmer)
+        case "$service" in plink-uartlite|t9-openocd|plink-stlink|t9-programmer)
             systemctl disable "$service"
         esac
     fi
@@ -44,9 +45,10 @@ for service in "${SERVICES[@]}"; do
 done
 exec 8>/run/lock/plink-pod1.lock
 exec 7>/run/lock/plink-pod2.lock
+exec 4>/run/lock/plink-pod3.lock
 exec 6>/run/lock/plink-uart0.lock
 exec 5>/run/lock/plink-uart1.lock
-flock -n 8 && flock -n 7 && flock -n 6 && flock -n 5 || {
+flock -n 8 && flock -n 7 && flock -n 4 && flock -n 6 && flock -n 5 || {
     echo "A non-service operation still owns hardware. Services left stopped." >&2
     exit 1
 }
@@ -59,7 +61,7 @@ switch_release() {
 }
 rollback() {
     trap - ERR
-    systemctl stop t9-cmsis-dap t9-uart-bridge t9-io-daemon || true
+    systemctl stop t9-cmsis-dap plink-uartlite t9-uart-bridge t9-io-daemon || true
     rm -f /run/plink/fpga-ready
     if [[ -n "$PREVIOUS" && -f "$PREVIOUS/release/manifest.json" ]]; then
         echo "Restoring previous verified release; clients remain stopped pending inspection." >&2
@@ -71,13 +73,16 @@ rollback() {
 }
 trap rollback ERR
 switch_release "$DEST"
+rm -f /etc/systemd/system/t9-io-daemon.service.d/60-plink-web.conf
+rm -f /etc/systemd/system/t9-uart-bridge.service.d/50-plink-native-uart.conf
+rm -f /etc/systemd/system/plink-uartlite.service
 for service in t9-fpga t9-cmsis-dap t9-uart-bridge t9-io-daemon; do
     install -m 644 "$DEST/t9_programmer/systemd/$service.service" "/etc/systemd/system/$service.service"
 done
 systemctl daemon-reload
 systemctl restart t9-fpga
-[[ $(cat /run/plink/fpga-ready) == plink-abi-2 ]]
-flock -u 8; flock -u 7; flock -u 6; flock -u 5
+[[ $(cat /run/plink/fpga-ready) == plink-abi-4 ]]
+flock -u 8; flock -u 7; flock -u 4; flock -u 6; flock -u 5
 systemctl start t9-uart-bridge
 systemctl start t9-io-daemon
 systemctl start t9-cmsis-dap

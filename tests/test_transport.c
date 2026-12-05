@@ -6,8 +6,9 @@
 #undef NDEBUG
 #include <assert.h>
 
-struct timespec dap_last_prog_ts;
+void dap_configure_pod(const dap_pod_config *cfg) { (void)cfg; }
 void dap_init(void) {}
+void dap_activity_poll(void) {}
 void dap_session_close(void) {}
 void dap_write_stats(FILE *file) { fputs("{}", file); }
 int dap_process_request(uint8_t *req, int len, uint8_t *reply, int cap)
@@ -50,7 +51,7 @@ int main(void)
     assert(ring_write(&session->uart[1].rx, "abcdef", 6));
     request.ep = 5; request.transfer_buffer_length = 2;
     assert(pending_in_push(&request));
-    assert(complete_pending(sockets[0], session));
+    assert(complete_pending(sockets[0], session, true));
     USBIP_RET_SUBMIT reply = completion(sockets[1]);
     assert(ntohl(reply.actual_length) == 2);
     char bytes[8] = {0};
@@ -65,7 +66,7 @@ int main(void)
         request.ep = 1; request.seqnum = 20 + i; request.transfer_buffer_length = 512;
         assert(pending_in_push(&request));
     }
-    assert(complete_pending(sockets[0], session));
+    assert(complete_pending(sockets[0], session, true));
     for (unsigned i = 0; i < DAP_RESPONSE_DEPTH; ++i) {
         reply = completion(sockets[1]);
         assert(ntohl(reply.seqnum) == 20 + i);
@@ -85,10 +86,14 @@ int main(void)
     assert(!dap_request_valid(truncated_write, sizeof(truncated_write)));
     uint8_t valid_write[] = {6, 0, 1, 0, 1, 0, 0, 0, 0};
     assert(dap_request_valid(valid_write, sizeof(valid_write)));
-    uint8_t truncated_stlink[] = {0xF2, 0x33, 0, 0, 0, 0, 255, 255};
-    uint8_t response[512];
-    assert(!process_stlink_command(truncated_stlink, sizeof(truncated_stlink),
-                                   response, sizeof(response)));
+    const plink_pod_desc *p1 = find_pod_by_busid("1-1");
+    const plink_pod_desc *p2 = find_pod_by_busid("1-2");
+    const plink_pod_desc *p3 = find_pod_by_busid("1-3");
+    assert(p1 && p1->has_cdc && p1->bcd_device == 0x0201);
+    assert(p2 && !p2->has_cdc && p2->bcd_device == 0x0202);
+    assert(p3 && !p3->has_cdc && p3->bcd_device == 0x0203);
+    assert(find_pod_by_busid("1-9") == NULL);
+    assert(complete_pending(sockets[0], session, false));
     uint8_t random[512];
     uint32_t rng = 1;
     for (unsigned iteration = 0; iteration < 100000; ++iteration) {

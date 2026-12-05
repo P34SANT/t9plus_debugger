@@ -1,5 +1,5 @@
 #
-# build_programmer_bitstream.tcl - Antminer T9+ STM32 Programmer Bitstream Builder
+# build_programmer_bitstream.tcl - Antminer T9+ Triple SWD Programmer Bitstream Builder
 #
 
 set script_dir [file normalize [file dirname [info script]]]
@@ -25,39 +25,32 @@ set xdc_file [file normalize [file join $repo_root "constraints" "t9_programmer.
 add_files -fileset constrs_1 -norecurse $xdc_file
 set_property target_constrs_file $xdc_file [current_fileset -constrset]
 
-# Update module reference if needed
+# Refresh BD module references safely
 puts "==> Refreshing Block Design module references..."
 catch { update_module_reference design_programmer_axi_swd_0_0 }
 catch { update_module_reference design_programmer_axi_swd_1_0 }
-catch { update_module_reference design_programmer_axi_swo_0_0 }
-catch { reset_run design_programmer_axi_swd_0_0_synth_1 }
+catch { update_module_reference design_programmer_axi_swd_2_0 }
+catch { update_module_reference design_programmer_axi_uart_1_0 }
+generate_target all [get_files -quiet "*design_programmer.bd"]
+update_compile_order -fileset sources_1
 
-# Launch Synthesis
-puts "==> Launching Synthesis (synth_1)..."
-reset_run impl_1 -quiet
-reset_run synth_1 -quiet
-reset_run impl_1
-reset_run synth_1
-launch_runs synth_1 -jobs 4
-wait_on_run synth_1
+# Single-process synthesis, implementation & bitstream (avoids OOC multi-process hang on Windows)
+puts "==> Running Single-Process Synthesis (synth_design)..."
+synth_design -top top_programmer -part xc7z010clg400-1
+puts "==> Running Optimization (opt_design)..."
+opt_design
+puts "==> Running Placement (place_design)..."
+place_design
+puts "==> Running Routing (route_design)..."
+route_design
 
-if {[get_property PROGRESS [get_runs synth_1]] != "100%"} {
-    puts "ERROR: Synthesis failed. Check synthesis log."
-    exit 1
-}
+set rpt_dir [file normalize [file join $repo_root "build_programmer" "inproc_reports"]]
+file mkdir $rpt_dir
+report_timing_summary -file [file join $rpt_dir "timing.rpt"]
+report_utilization -file [file join $rpt_dir "utilization.rpt"]
+report_io -file [file join $rpt_dir "io.rpt"]
+report_drc -file [file join $rpt_dir "drc.rpt"]
 
-# Launch Implementation & Generate Bitstream
-puts "==> Launching Implementation & Bitstream Generation (impl_1)..."
-reset_run impl_1 -quiet
-launch_runs impl_1 -to_step write_bitstream -jobs 4
-wait_on_run impl_1
-
-if {[get_property PROGRESS [get_runs impl_1]] != "100%"} {
-    puts "ERROR: Implementation failed. Check implementation log."
-    exit 1
-}
-
-open_run impl_1
 set worst_setup [get_timing_paths -delay_type max -max_paths 1]
 set worst_hold [get_timing_paths -delay_type min -max_paths 1]
 if {[llength $worst_setup] == 0 || [get_property SLACK $worst_setup] < 0 ||
@@ -65,9 +58,11 @@ if {[llength $worst_setup] == 0 || [get_property SLACK $worst_setup] < 0 ||
     error "Internal routed timing failed; no release will be packaged"
 }
 
-# Locate output bitstream
-set impl_dir [get_property DIRECTORY [get_runs impl_1]]
+set impl_dir [file normalize [file join $repo_root "build_programmer" "t9_stm32_programmer.runs" "impl_1"]]
+file mkdir $impl_dir
 set bit_file [file normalize [file join $impl_dir "top_programmer.bit"]]
+puts "==> Writing Bitstream ($bit_file)..."
+write_bitstream -force $bit_file
 set hwh_file [file normalize [file join $repo_root "build_programmer" "t9_stm32_programmer.gen" "sources_1" "bd" "design_programmer" "hw_handoff" "design_programmer.hwh"]]
 
 set dest_bit [file normalize [file join $repo_root "t9_programmer.bit"]]

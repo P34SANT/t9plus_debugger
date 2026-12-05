@@ -1,5 +1,5 @@
 [Unit]
-Description=Plink web interface and target controls
+Description=Plink Rust web interface, D3 IRQ LED manager, and target controls
 After=t9-fpga.service network.target
 Requires=t9-fpga.service
 PartOf=t9-fpga.service
@@ -7,9 +7,10 @@ PartOf=t9-fpga.service
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/opt/plink/current/t9_programmer/io_daemon
-ExecStart=/usr/bin/python3 /opt/plink/current/t9_programmer/io_daemon/io_daemon.py
+WorkingDirectory=/opt/plink/current/t9_programmer
+ExecStart=/opt/plink/current/t9_programmer/bin/t9-io-daemon
 Environment=PLINK_BIND_ADDRESS=0.0.0.0
+Environment=PLINK_ROOT=/opt/plink/current/t9_programmer
 Restart=always
 RestartSec=2
 StandardOutput=journal

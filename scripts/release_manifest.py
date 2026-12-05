@@ -9,9 +9,11 @@ import tempfile
 
 from bit_to_pcap import bit_to_pcap
 
-ABI = 2
+ABI = 4
 EXTENSIONS = {".v", ".xdc", ".tcl", ".c", ".h", ".inc", ".py", ".sh",
-              ".service", ".json", ".go", ".dtsi", ".html", ".css", ".js"}
+              ".service", ".json", ".go", ".dtsi", ".html", ".css", ".js",
+              ".rs", ".toml", ".md"}
+TEXT_FILENAMES = {"Makefile", "go.mod", "go.sum", "t9-reset"}
 
 
 def sha(data):
@@ -22,11 +24,17 @@ def source_hashes(root):
     result = {}
     for directory in ("vivado", "constraints", "scripts", "t9_programmer", "plink-tray", "hardware"):
         for path in sorted((root / directory).rglob("*")):
-            if path.is_file() and (path.suffix in EXTENSIONS or
-                                   path.name in ("Makefile", "go.mod", "go.sum") or
-                                   path.parent == root / "t9_programmer" / "bin"):
+            if not path.is_file():
+                continue
+            if "target" in path.parts or path.name == "Cargo.lock":
+                continue
+            in_bin = path.parent == root / "t9_programmer" / "bin"
+            if path.suffix in EXTENSIONS or path.name in TEXT_FILENAMES:
                 # Text checkout line endings differ between Windows and Linux.
                 result[path.relative_to(root).as_posix()] = sha(path.read_bytes().replace(b"\r\n", b"\n"))
+            elif in_bin:
+                # Cross-compiled ELF binaries must be hashed byte-for-byte without CR/LF mutation.
+                result[path.relative_to(root).as_posix()] = sha(path.read_bytes())
     return result
 
 
@@ -54,9 +62,14 @@ def package(root, bit, hwh, snapshot, output):
     if sources != json.loads(snapshot.read_text()):
         raise ValueError("Sources changed during Vivado build; rebuild before packaging")
     hwh_data = hwh.read_bytes()
-    for required in (b"axi_swd_0", b"axi_swd_1", b"axi_swo_0", b"43C20000"):
+    for required in (b"axi_swd_0", b"axi_swd_1", b"axi_swd_2",
+                     b"axi_uart_1", b"axi_gpio_0",
+                     b"43C00000", b"43C10000", b"43C20000", b"42C00000", b"41200000"):
         if required not in hwh_data:
             raise ValueError(f"Missing hardware block: {required!r}")
+    for legacy in (b"axi_swo_0", b"axi_uartlite_0"):
+        if legacy in hwh_data:
+            raise ValueError(f"Unexpected legacy {legacy!r} block in HWH")
     if output.exists():
         raise ValueError("Release directory already exists; choose a new immutable directory")
     output.parent.mkdir(parents=True, exist_ok=True)
