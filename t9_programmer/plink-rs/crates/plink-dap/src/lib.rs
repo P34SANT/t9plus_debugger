@@ -9,7 +9,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const DAP_PACKET_SIZE: usize = 512;
+pub const DAP_PACKET_SIZE: usize = 1024;
 pub const DAP_PACKET_COUNT: u8 = 8;
 
 pub const ID_DAP_INFO: u8 = 0x00;
@@ -32,10 +32,10 @@ pub const ID_DAP_QUEUE_COMMANDS: u8 = 0x7E;
 pub const ID_DAP_EXECUTE_COMMANDS: u8 = 0x7F;
 pub const ID_DAP_INVALID: u8 = 0xFF;
 
-const DAP_OK: u8 = 0x00;
-const DAP_ERROR: u8 = 0xFF;
-const DAP_PORT_DISABLED: u8 = 0;
-const DAP_PORT_SWD: u8 = 1;
+pub const DAP_OK: u8 = 0x00;
+pub const DAP_ERROR: u8 = 0xFF;
+pub const DAP_PORT_DISABLED: u8 = 0;
+pub const DAP_PORT_SWD: u8 = 1;
 
 const DAP_TRANSFER_AP_N_DP: u8 = 1 << 0;
 const DAP_TRANSFER_R_N_W: u8 = 1 << 1;
@@ -63,6 +63,7 @@ pub struct DapMetrics {
     pub batches_run: u64,
     pub batch_items: u64,
     pub hw_wait_retries: u64,
+    pub auto_derates: u64,
     pub usb_rx_packets: u64,
     pub usb_tx_packets: u64,
     pub buf_errors: u64,
@@ -122,13 +123,15 @@ pub fn validate_single_command(data: &[u8]) -> Option<usize> {
             }
             let count = u16::from_le_bytes([data[2], data[3]]) as usize;
             if (data[4] & DAP_TRANSFER_R_N_W) != 0 {
-                if count > 127 {
+                let max_reads = (DAP_PACKET_SIZE - 4) / 4; // 255 reads at 1024 B packet size
+                if count > max_reads {
                     return None;
                 }
                 return Some(5);
             } else {
+                let max_writes = (DAP_PACKET_SIZE - 5) / 4; // 254 writes at 1024 B packet size
                 let total = 5 + count * 4;
-                if count > 126 || data.len() < total {
+                if count > max_writes || data.len() < total {
                     return None;
                 }
                 return Some(total);
@@ -190,6 +193,7 @@ pub struct DapProcessor<B: RegBus> {
     abort_pending: bool,
     host_connected: bool,
     host_running: bool,
+    consecutive_proto_errors: u8,
 }
 
 impl<B: RegBus> DapProcessor<B> {
@@ -211,7 +215,31 @@ impl<B: RegBus> DapProcessor<B> {
             abort_pending: false,
             host_connected: false,
             host_running: false,
+            consecutive_proto_errors: 0,
         }
+    }
+
+    pub fn apply_cached_config(
+        &mut self,
+        clock_hz: u32,
+        idle_cycles: u8,
+        wait_retry: u16,
+        match_retry: u16,
+        turnaround: u8,
+        data_phase: bool,
+    ) {
+        if clock_hz > 0 {
+            self.engine.set_clock(clock_hz);
+        }
+        self.idle_cycles = idle_cycles;
+        self.wait_retry = wait_retry;
+        self.match_retry = match_retry;
+        self.turnaround = turnaround.clamp(1, 4);
+        self.data_phase = data_phase;
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected_port != DAP_PORT_DISABLED
     }
 
     pub fn close_session(&mut self) {
@@ -813,8 +841,9 @@ impl<B: RegBus> DapProcessor<B> {
             }
             let hw_limit = remaining_waits.min(255) as u8;
             let idle = self.effective_idle();
+            let chunk = (batch.len() - cursor).min(255);
             match self.engine.run_batch(
-                &batch[cursor..],
+                &batch[cursor..cursor + chunk],
                 idle,
                 hw_limit,
                 self.turnaround,
@@ -827,8 +856,11 @@ impl<B: RegBus> DapProcessor<B> {
                     self.metrics.hw_wait_retries += res.waits_total as u64;
                     cursor += res.exec_count as usize;
                     if !res.err {
-                        final_ack = SWD_TRANSFER_OK;
-                        break;
+                        if cursor >= batch.len() {
+                            final_ack = SWD_TRANSFER_OK;
+                            break;
+                        }
+                        continue;
                     }
                     if res.err_parity || !matches!(res.err_ack, 1 | 2 | 4) {
                         final_ack = SWD_TRANSFER_ERROR;
@@ -867,10 +899,13 @@ impl<B: RegBus> DapProcessor<B> {
                 .transfer(req, data, idle, self.turnaround, self.data_phase);
             self.metrics.swd_attempts += 1;
             if ack != SWD_TRANSFER_WAIT {
-                if ack == SWD_TRANSFER_FAULT {
+                if ack == SWD_TRANSFER_OK {
+                    self.consecutive_proto_errors = 0;
+                } else if ack == SWD_TRANSFER_FAULT {
                     self.metrics.swd_faults += 1;
                 } else if ack == SWD_TRANSFER_ERROR {
                     self.metrics.swd_errors += 1;
+                    self.maybe_auto_derate();
                 }
                 return ack;
             }
@@ -1024,19 +1059,35 @@ impl<B: RegBus> DapProcessor<B> {
         resp[header_idx + 2] = last_ack;
     }
 
+    fn maybe_auto_derate(&mut self) {
+        if self.connected_port == DAP_PORT_SWD && self.metrics.swd_attempts > 0 {
+            self.consecutive_proto_errors = self.consecutive_proto_errors.saturating_add(1);
+            if self.consecutive_proto_errors >= 3 && self.engine.clock_hz > 1_000_000 {
+                let next_hz = (self.engine.clock_hz / 2).max(1_000_000);
+                self.engine.set_clock(next_hz);
+                self.metrics.auto_derates += 1;
+                self.consecutive_proto_errors = 0;
+            }
+        }
+    }
+
     fn record_ack_stats(&mut self, exec_total: usize, ack: u8) {
         self.metrics.swd_attempts += exec_total as u64;
-        if ack == SWD_TRANSFER_WAIT {
+        if ack == SWD_TRANSFER_OK {
+            self.consecutive_proto_errors = 0;
+        } else if ack == SWD_TRANSFER_WAIT {
             self.metrics.swd_waits += 1;
         } else if ack == SWD_TRANSFER_FAULT {
             self.metrics.swd_faults += 1;
         } else if ack == SWD_TRANSFER_ERROR {
             self.metrics.swd_errors += 1;
+            self.maybe_auto_derate();
         }
     }
 
     pub fn metrics_snapshot(&self, active: bool) -> Json {
         let (hi_dips, lo_spikes, dio_glitches, bus_faults) = self.engine.diag_snapshot();
+        let (_, _, nrst_high) = self.engine.read_pins();
         let mut obj = BTreeMap::new();
         obj.insert("pod".into(), Json::Int(self.cfg.index as i64));
         obj.insert("product".into(), Json::Str(self.cfg.product.into()));
@@ -1047,6 +1098,15 @@ impl<B: RegBus> DapProcessor<B> {
             Json::Str(format!("0x{:08X}", self.cfg.hw_base)),
         );
         obj.insert("clock_hz".into(), Json::Int(self.engine.clock_hz as i64));
+        obj.insert(
+            "max_packet_size".into(),
+            Json::Int(DAP_PACKET_SIZE as i64),
+        );
+        obj.insert("nrst_high".into(), Json::Bool(nrst_high));
+        obj.insert(
+            "auto_derates".into(),
+            Json::Int(self.metrics.auto_derates as i64),
+        );
         obj.insert(
             "swd_attempts".into(),
             Json::Int(self.metrics.swd_attempts as i64),
@@ -1092,6 +1152,33 @@ impl<B: RegBus> DapProcessor<B> {
         std::fs::rename(&tmp, &target).map_err(|e| format!("rename stats: {}", e))?;
         Ok(())
     }
+}
+
+pub fn handle_info_static(cfg: &PodConfig, id: u8) -> Vec<u8> {
+    let mut resp = Vec::with_capacity(64);
+    resp.push(ID_DAP_INFO);
+    match id {
+        0x01 => push_cstr_info(&mut resp, "Plink"),
+        0x02 => push_cstr_info(&mut resp, cfg.product),
+        0x03 => push_cstr_info(&mut resp, cfg.serial),
+        0x04 => push_cstr_info(&mut resp, "2.1.0"),
+        0x09 => push_cstr_info(&mut resp, "0.4.0"),
+        0xF0 => {
+            resp.push(1);
+            resp.push(0x11);
+        }
+        0xFE => {
+            resp.push(1);
+            resp.push(DAP_PACKET_COUNT);
+        }
+        0xFF => {
+            let bytes = (DAP_PACKET_SIZE as u16).to_le_bytes();
+            resp.push(2);
+            resp.extend_from_slice(&bytes);
+        }
+        _ => resp.push(0),
+    }
+    resp
 }
 
 fn push_cstr_info(resp: &mut Vec<u8>, s: &str) {
@@ -1316,5 +1403,40 @@ mod tests {
         assert_eq!(comp[1], 2);
         assert_eq!(&comp[2..4], &[ID_DAP_SWJ_CLOCK, DAP_OK]);
         assert_eq!(&comp[4..6], &[ID_DAP_CONNECT, DAP_PORT_SWD]);
+    }
+
+    #[test]
+    fn packet_1024_block_read_splits_batches_and_auto_derates() {
+        let mut proc = make_proc();
+        assert_eq!(
+            proc.process_packet(&[ID_DAP_INFO, 0xFF]),
+            vec![ID_DAP_INFO, 2, 0x00, 0x04] // 1024 B
+        );
+        proc.process_packet(&[ID_DAP_CONNECT, 1]);
+        proc.process_packet(&[ID_DAP_SWJ_CLOCK, 0x80, 0x96, 0x98, 0x00]); // 10 MHz
+        assert_eq!(proc.engine.clock_hz, 10_000_000);
+
+        // 255-word AP_READ block => 256 HW items => cleanly chunked across 255 + 1 batches
+        {
+            let mut s = proc.engine.bus.completed_script.borrow_mut();
+            for i in 0..256u32 {
+                s.push_back((0xA000_0000 + i, 1));
+            }
+        }
+        let resp = proc.process_packet(&[ID_DAP_TRANSFER_BLOCK, 0, 255, 0, 0x0F]);
+        assert_eq!(resp[0], ID_DAP_TRANSFER_BLOCK);
+        assert_eq!(u16::from_le_bytes([resp[1], resp[2]]), 255);
+        assert_eq!(resp[3], SWD_TRANSFER_OK);
+        assert_eq!(resp.len(), 4 + 255 * 4);
+        assert_eq!(proc.metrics.batches_run, 2);
+
+        // 3 consecutive protocol errors trigger automatic clock step-down
+        for _ in 0..3 {
+            proc.engine.bus.completed_script.borrow_mut().push_back((0, 7));
+            let r = proc.process_packet(&[ID_DAP_TRANSFER, 0, 1, 0x02]);
+            assert_eq!(r[2], SWD_TRANSFER_ERROR);
+        }
+        assert_eq!(proc.metrics.auto_derates, 1);
+        assert_eq!(proc.engine.clock_hz, 5_000_000);
     }
 }

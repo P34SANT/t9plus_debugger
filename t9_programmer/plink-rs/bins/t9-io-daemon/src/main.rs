@@ -316,7 +316,7 @@ mod runtime {
             .unwrap_or_default()
             .as_secs_f64();
         let mut root = BTreeMap::new();
-        for name in ["pod1", "pod2", "pod3", "uart"] {
+        for name in ["pod1", "pod2", "pod3", "uart", "openocd"] {
             let p = Path::new(STATS_DIR).join(format!("{}.json", name));
             let mut item = BTreeMap::new();
             if let (Ok(meta), Ok(raw)) = (fs::metadata(&p), fs::read_to_string(&p)) {

@@ -4,9 +4,15 @@ mod usbip;
 #[cfg(unix)]
 mod runtime {
     use crate::usbip::*;
-    use plink_dap::DapProcessor;
+    use plink_dap::{
+        handle_info_static, DapProcessor, DAP_ERROR, DAP_OK, DAP_PACKET_SIZE, ID_DAP_CONNECT,
+        ID_DAP_DELAY, ID_DAP_DISCONNECT, ID_DAP_EXECUTE_COMMANDS, ID_DAP_HOST_STATUS,
+        ID_DAP_INFO, ID_DAP_INVALID, ID_DAP_QUEUE_COMMANDS, ID_DAP_RESET_TARGET,
+        ID_DAP_SWD_CONFIGURE, ID_DAP_SWJ_CLOCK, ID_DAP_SWJ_PINS, ID_DAP_TRANSFER,
+        ID_DAP_TRANSFER_ABORT, ID_DAP_TRANSFER_BLOCK, ID_DAP_TRANSFER_CONFIGURE,
+    };
     use plink_hal::lock::ResourceLease;
-    use plink_hal::mmio::{is_fpga_operating, MmioRegion, RegBus};
+    use plink_hal::mmio::{is_fpga_operating, MmioRegion};
     use plink_hal::swd::AxiSwdEngine;
     use plink_hal::uart::LineCoding;
     use std::collections::VecDeque;
@@ -23,8 +29,22 @@ mod runtime {
     const UART_CTRL_SOCK: &str = "/run/plink/uart-ctrl.sock";
     const RING_CAP: usize = 65536;
     const EP_TIMEOUT_STALL: i32 = -32;
+    const TCP_QUICKACK_OPT: libc::c_int = 12;
 
     static RUNNING: AtomicBool = AtomicBool::new(true);
+
+    fn set_tcp_quickack(fd: libc::c_int) {
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                TCP_QUICKACK_OPT,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
 
     extern "C" fn handle_sig(_: libc::c_int) {
         RUNNING.store(false, Ordering::SeqCst);
@@ -171,8 +191,172 @@ mod runtime {
         Ok(())
     }
 
+    struct HwSession {
+        dap: DapProcessor<MmioRegion>,
+        _lease: ResourceLease,
+    }
+
+    struct LazyDapSession<'a> {
+        pod: &'a PodSpec,
+        hw: Option<HwSession>,
+        clock_hz: u32,
+        idle_cycles: u8,
+        wait_retry: u16,
+        match_retry: u16,
+        turnaround: u8,
+        data_phase: bool,
+    }
+
+    impl<'a> LazyDapSession<'a> {
+        fn new(pod: &'a PodSpec) -> Self {
+            Self {
+                pod,
+                hw: None,
+                clock_hz: 0,
+                idle_cycles: 0,
+                wait_retry: 100,
+                match_retry: 100,
+                turnaround: 1,
+                data_phase: false,
+            }
+        }
+
+        fn cache_config_packet(&mut self, req: &[u8]) {
+            if req.is_empty() {
+                return;
+            }
+            match req[0] {
+                ID_DAP_SWJ_CLOCK if req.len() >= 5 => {
+                    let hz = u32::from_le_bytes([req[1], req[2], req[3], req[4]]);
+                    if hz > 0 {
+                        self.clock_hz = hz;
+                    }
+                }
+                ID_DAP_TRANSFER_CONFIGURE if req.len() >= 6 => {
+                    self.idle_cycles = req[1];
+                    self.wait_retry = u16::from_le_bytes([req[2], req[3]]);
+                    self.match_retry = u16::from_le_bytes([req[4], req[5]]);
+                }
+                ID_DAP_SWD_CONFIGURE if req.len() >= 2 => {
+                    self.turnaround = (req[1] & 0x03) + 1;
+                    self.data_phase = (req[1] & 0x04) != 0;
+                }
+                _ => {}
+            }
+        }
+
+        fn ensure_hw(&mut self) -> Result<&mut DapProcessor<MmioRegion>, ()> {
+            if self.hw.is_none() {
+                let lease = ResourceLease::acquire(&[self.pod.lock_name]).map_err(|_| ())?;
+                let mmio =
+                    MmioRegion::open_prefer_uio(self.pod.cfg.hw_base, 0x10000).map_err(|_| ())?;
+                let engine = AxiSwdEngine::new(mmio).map_err(|_| ())?;
+                let mut dap = DapProcessor::new(self.pod.cfg.clone(), engine);
+                dap.apply_cached_config(
+                    self.clock_hz,
+                    self.idle_cycles,
+                    self.wait_retry,
+                    self.match_retry,
+                    self.turnaround,
+                    self.data_phase,
+                );
+                let _ = dap.write_stats(Path::new(STATS_DIR), true);
+                self.hw = Some(HwSession { dap, _lease: lease });
+            }
+            Ok(&mut self.hw.as_mut().unwrap().dap)
+        }
+
+        fn release_hw(&mut self) {
+            if let Some(mut hw) = self.hw.take() {
+                hw.dap.close_session();
+                let _ = hw.dap.write_stats(Path::new(STATS_DIR), false);
+                drop(hw);
+            }
+        }
+
+        fn refresh_stats_if_active(&self) {
+            if let Some(ref hw) = self.hw {
+                let _ = hw.dap.write_stats(Path::new(STATS_DIR), true);
+            }
+        }
+
+        fn process_packet(&mut self, req: &[u8]) -> Vec<u8> {
+            if req.is_empty() || req.len() > DAP_PACKET_SIZE {
+                return vec![ID_DAP_INVALID];
+            }
+            self.cache_config_packet(req);
+
+            if self.hw.is_none() {
+                match req[0] {
+                    ID_DAP_INFO if req.len() >= 2 => {
+                        return handle_info_static(&self.pod.cfg, req[1]);
+                    }
+                    ID_DAP_HOST_STATUS if req.len() >= 3 => {
+                        return vec![ID_DAP_HOST_STATUS, DAP_OK];
+                    }
+                    ID_DAP_DISCONNECT => return vec![ID_DAP_DISCONNECT, DAP_OK],
+                    ID_DAP_TRANSFER_ABORT => return vec![ID_DAP_TRANSFER_ABORT, DAP_OK],
+                    ID_DAP_TRANSFER_CONFIGURE if req.len() >= 6 => {
+                        return vec![ID_DAP_TRANSFER_CONFIGURE, DAP_OK];
+                    }
+                    ID_DAP_SWD_CONFIGURE if req.len() >= 2 => {
+                        return vec![ID_DAP_SWD_CONFIGURE, DAP_OK];
+                    }
+                    ID_DAP_SWJ_CLOCK if req.len() >= 5 => {
+                        let hz = u32::from_le_bytes([req[1], req[2], req[3], req[4]]);
+                        return if hz == 0 {
+                            vec![ID_DAP_SWJ_CLOCK, DAP_ERROR]
+                        } else {
+                            vec![ID_DAP_SWJ_CLOCK, DAP_OK]
+                        };
+                    }
+                    ID_DAP_DELAY if req.len() >= 3 => {
+                        let us = u16::from_le_bytes([req[1], req[2]]) as u64;
+                        thread::sleep(Duration::from_micros(us));
+                        return vec![ID_DAP_DELAY, DAP_OK];
+                    }
+                    ID_DAP_CONNECT if req.len() >= 2 && req[1] != 0 && req[1] != 1 => {
+                        return vec![ID_DAP_CONNECT, 0];
+                    }
+                    _ => {}
+                }
+            }
+
+            if self.hw.is_some() && req[0] == ID_DAP_DISCONNECT {
+                let resp = self.hw.as_mut().unwrap().dap.process_packet(req);
+                self.release_hw();
+                return resp;
+            }
+
+            let Ok(dap) = self.ensure_hw() else {
+                return busy_error_response(req);
+            };
+            let was_connected = dap.is_connected();
+            let resp = dap.process_packet(req);
+            if matches!(req[0], ID_DAP_EXECUTE_COMMANDS | ID_DAP_QUEUE_COMMANDS)
+                && was_connected
+                && !self.hw.as_ref().unwrap().dap.is_connected()
+            {
+                self.release_hw();
+            }
+            resp
+        }
+    }
+
+    fn busy_error_response(req: &[u8]) -> Vec<u8> {
+        match req[0] {
+            ID_DAP_CONNECT => vec![ID_DAP_CONNECT, 0],
+            ID_DAP_RESET_TARGET => vec![ID_DAP_RESET_TARGET, DAP_ERROR, 0],
+            ID_DAP_SWJ_PINS => vec![ID_DAP_SWJ_PINS, 0],
+            ID_DAP_TRANSFER | ID_DAP_TRANSFER_BLOCK => vec![req[0], 0, DAP_ERROR],
+            ID_DAP_EXECUTE_COMMANDS | ID_DAP_QUEUE_COMMANDS => vec![req[0], 0],
+            other => vec![other, DAP_ERROR],
+        }
+    }
+
     fn handle_client(mut stream: TcpStream) -> i32 {
         let _ = stream.set_nodelay(true);
+        set_tcp_quickack(stream.as_raw_fd());
         let _ = stream.set_nonblocking(false);
 
         let mut op_hdr = [0u8; 8];
@@ -197,27 +381,19 @@ mod runtime {
                     let _ = write_all_blocking(&mut stream, &build_op_rep_import(None, 1));
                     return 0;
                 };
-                let Ok(_lease) = ResourceLease::acquire(&[pod.lock_name]) else {
+                // Hold only the USB/IP attach lease so the tray remains connected 24/7 while
+                // physical FPGA SWD access (`pod1..3`) is acquired lazily on DAP_Connect.
+                let Ok(_usb_lease) = ResourceLease::acquire(&[pod.usb_lock_name]) else {
                     let _ = write_all_blocking(&mut stream, &build_op_rep_import(None, 1));
                     return 0;
-                };
-                let Ok(mmio) = MmioRegion::open_prefer_uio(pod.cfg.hw_base, 0x10000) else {
-                    let _ = write_all_blocking(&mut stream, &build_op_rep_import(None, 1));
-                    return 1;
-                };
-                let Ok(engine) = AxiSwdEngine::new(mmio) else {
-                    let _ = write_all_blocking(&mut stream, &build_op_rep_import(None, 1));
-                    return 1;
                 };
                 if write_all_blocking(&mut stream, &build_op_rep_import(Some(pod), 0)).is_err() {
                     return 0;
                 }
 
-                let mut dap = DapProcessor::new(pod.cfg.clone(), engine);
-                let _ = dap.write_stats(Path::new(STATS_DIR), true);
+                let mut dap = LazyDapSession::new(pod);
                 run_usbip_session(stream, pod, &mut dap);
-                dap.close_session();
-                let _ = dap.write_stats(Path::new(STATS_DIR), false);
+                dap.release_hw();
                 0
             }
             _ => 0,
@@ -352,10 +528,10 @@ mod runtime {
         }
     }
 
-    fn run_usbip_session<B: RegBus>(
+    fn run_usbip_session(
         mut stream: TcpStream,
         pod: &PodSpec,
-        dap: &mut DapProcessor<B>,
+        dap: &mut LazyDapSession<'_>,
     ) {
         let _ = stream.set_nonblocking(true);
         let mut rx_buf: Vec<u8> = Vec::with_capacity(8192);
@@ -441,14 +617,21 @@ mod runtime {
             }
 
             // Read nonblocking from USB/IP socket
+            let mut got_usb_bytes = false;
             loop {
                 match stream.read(&mut read_tmp) {
                     Ok(0) => return,
-                    Ok(n) => rx_buf.extend_from_slice(&read_tmp[..n]),
+                    Ok(n) => {
+                        rx_buf.extend_from_slice(&read_tmp[..n]);
+                        got_usb_bytes = true;
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => return,
                 }
+            }
+            if got_usb_bytes {
+                set_tcp_quickack(stream.as_raw_fd());
             }
 
             // Parse complete USB/IP frames in rx_buf
@@ -510,7 +693,7 @@ mod runtime {
             }
 
             if last_stats.elapsed() >= Duration::from_millis(500) {
-                let _ = dap.write_stats(Path::new(STATS_DIR), true);
+                dap.refresh_stats_if_active();
                 last_stats = Instant::now();
             }
         }
@@ -554,10 +737,10 @@ mod runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle_submit<B: RegBus>(
+    fn handle_submit(
         stream: &mut TcpStream,
         pod: &PodSpec,
-        dap: &mut DapProcessor<B>,
+        dap: &mut LazyDapSession<'_>,
         urb: &CmdSubmit,
         payload: &[u8],
         pending_dap_in: &mut VecDeque<CmdSubmit>,

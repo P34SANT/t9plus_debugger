@@ -14,12 +14,16 @@ mkdir -p /opt/plink/releases /run/plink /etc/plink /var/lib/plink/uploads
 chmod 700 /var/lib/plink/uploads
 if [[ -e "$DEST" ]]; then
     python3 "$DEST/scripts/release_manifest.py" verify --root "$DEST" --output "$DEST/release"
-    for bin in t9-cmsis-dap t9-uart-bridge t9-io-daemon t9-io; do
+    for bin in t9-cmsis-dap t9-uart-bridge t9-io-daemon t9-io t9-openocd; do
         [[ -x "$DEST/t9_programmer/bin/$bin" ]] || {
             echo "Existing release missing $bin; inspect it before retrying." >&2
             exit 1
         }
     done
+    [[ -f "$DEST/t9_programmer/bin/libplink_hid_shim.so" ]] || {
+        echo "Existing release missing libplink_hid_shim.so; inspect it before retrying." >&2
+        exit 1
+    }
 else
     mkdir "$DEST"
     cp -a scripts t9_programmer vivado constraints plink-tray hardware release "$DEST/"
@@ -35,7 +39,7 @@ SERVICES=(t9-cmsis-dap plink-uartlite t9-uart-bridge t9-io-daemon t9-openocd pli
 for service in "${SERVICES[@]}"; do
     if [[ $(systemctl show "$service" -p LoadState --value) != not-found ]]; then
         systemctl stop "$service"
-        case "$service" in plink-uartlite|t9-openocd|plink-stlink|t9-programmer)
+        case "$service" in plink-uartlite|plink-stlink|t9-programmer)
             systemctl disable "$service"
         esac
     fi
@@ -61,7 +65,7 @@ switch_release() {
 }
 rollback() {
     trap - ERR
-    systemctl stop t9-cmsis-dap plink-uartlite t9-uart-bridge t9-io-daemon || true
+    systemctl stop t9-cmsis-dap plink-uartlite t9-uart-bridge t9-io-daemon t9-openocd || true
     rm -f /run/plink/fpga-ready
     if [[ -n "$PREVIOUS" && -f "$PREVIOUS/release/manifest.json" ]]; then
         echo "Restoring previous verified release; clients remain stopped pending inspection." >&2
@@ -76,9 +80,10 @@ switch_release "$DEST"
 rm -f /etc/systemd/system/t9-io-daemon.service.d/60-plink-web.conf
 rm -f /etc/systemd/system/t9-uart-bridge.service.d/50-plink-native-uart.conf
 rm -f /etc/systemd/system/plink-uartlite.service
-for service in t9-fpga t9-cmsis-dap t9-uart-bridge t9-io-daemon; do
+for service in t9-fpga t9-cmsis-dap t9-uart-bridge t9-io-daemon t9-openocd; do
     install -m 644 "$DEST/t9_programmer/systemd/$service.service" "/etc/systemd/system/$service.service"
 done
+[[ -f /etc/plink/openocd.conf ]] || install -m 644 "$DEST/t9_programmer/openocd/openocd.conf" /etc/plink/openocd.conf
 systemctl daemon-reload
 systemctl restart t9-fpga
 [[ $(cat /run/plink/fpga-ready) == plink-abi-4 ]]
@@ -86,8 +91,9 @@ flock -u 8; flock -u 7; flock -u 4; flock -u 6; flock -u 5
 systemctl start t9-uart-bridge
 systemctl start t9-io-daemon
 systemctl start t9-cmsis-dap
-systemctl is-active --quiet t9-fpga t9-uart-bridge t9-io-daemon t9-cmsis-dap
-systemctl enable t9-fpga t9-cmsis-dap t9-uart-bridge t9-io-daemon
+systemctl start t9-openocd
+systemctl is-active --quiet t9-fpga t9-uart-bridge t9-io-daemon t9-cmsis-dap t9-openocd
+systemctl enable t9-fpga t9-cmsis-dap t9-uart-bridge t9-io-daemon t9-openocd
 ln -sfn /opt/plink/current/t9_programmer/bin/t9-io /usr/local/bin/t9-io
 ln -sfn /opt/plink/current/t9_programmer/bin/t9-reset /usr/local/bin/t9-reset
 trap - ERR

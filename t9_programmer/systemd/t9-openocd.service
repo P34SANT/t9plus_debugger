@@ -1,5 +1,5 @@
 [Unit]
-Description=Antminer T9+ OpenOCD STM32 SWD Debugger Server
+Description=Antminer T9+ Plink On-Board OpenOCD Multi-Channel SWD Server (ABI 4)
 After=t9-fpga.service network.target
 Requires=t9-fpga.service
 StartLimitIntervalSec=0
@@ -7,10 +7,11 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/home/xilinx/t9_programmer/openocd
-ExecStart=/home/xilinx/t9_programmer/openocd/t9_openocd_server.sh stm32f4x
+RuntimeDirectory=plink
+RuntimeDirectoryPreserve=yes
+ExecStart=/opt/plink/current/t9_programmer/bin/t9-openocd
 Restart=always
-RestartSec=5
+RestartSec=2
 StandardOutput=journal
 StandardError=journal
 

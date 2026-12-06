@@ -20,6 +20,7 @@ pub struct PodSpec {
     pub bcd_device: u16,
     pub has_cdc: bool,
     pub lock_name: &'static str,
+    pub usb_lock_name: &'static str,
 }
 
 pub const PODS: [PodSpec; 3] = [
@@ -36,6 +37,7 @@ pub const PODS: [PodSpec; 3] = [
         bcd_device: 0x0204,
         has_cdc: true,
         lock_name: "pod1",
+        usb_lock_name: "usb-pod1",
     },
     PodSpec {
         cfg: PodConfig {
@@ -50,6 +52,7 @@ pub const PODS: [PodSpec; 3] = [
         bcd_device: 0x0202,
         has_cdc: false,
         lock_name: "pod2",
+        usb_lock_name: "usb-pod2",
     },
     PodSpec {
         cfg: PodConfig {
@@ -64,6 +67,7 @@ pub const PODS: [PodSpec; 3] = [
         bcd_device: 0x0202,
         has_cdc: false,
         lock_name: "pod3",
+        usb_lock_name: "usb-pod3",
     },
 ];
 

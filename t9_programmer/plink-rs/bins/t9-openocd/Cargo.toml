@@ -1,0 +1,9 @@
+[package]
+name = "t9-openocd"
+version = "0.4.1"
+edition = "2021"
+
+[dependencies]
+plink-hal = { path = "../../crates/plink-hal" }
+plink-dap = { path = "../../crates/plink-dap" }
+libc = "0.2"

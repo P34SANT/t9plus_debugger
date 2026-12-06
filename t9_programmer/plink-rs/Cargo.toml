@@ -7,6 +7,7 @@ members = [
     "bins/t9-uart-bridge",
     "bins/t9-io-daemon",
     "bins/t9-io",
+    "bins/t9-openocd",
 ]
 
 [profile.release]

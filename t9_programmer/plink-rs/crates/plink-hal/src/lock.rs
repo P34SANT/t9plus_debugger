@@ -4,7 +4,7 @@ use std::collections::HashSet;
 pub fn valid_resource_name(name: &str) -> bool {
     matches!(
         name,
-        "pod1" | "pod2" | "pod3" | "uart0" | "uart1" | "d3" | "deploy"
+        "pod1" | "pod2" | "pod3" | "usb-pod1" | "usb-pod2" | "usb-pod3" | "uart0" | "uart1" | "d3" | "deploy"
     )
 }
 

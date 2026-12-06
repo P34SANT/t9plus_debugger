@@ -24,9 +24,10 @@ Most hot-path work runs directly in Zynq FPGA fabric instead of CPU bit-banging 
 | `axi_uart_1` (`UART1`) | `0x42C00000`, SPI `32` | Custom PL UART (`axi_uart_engine.v`) with 1024-byte TX/RX BRAM FIFOs, 3-sample RX majority voting, programmable baud/parity/stop, UIO watermark + idle IRQ (`IRQ_F2P[3]`) -> TCP `:2001` -> `Plink UART 1` |
 | `axi_gpio_0` (LEDs) | `0x41200000`, SPI `33` | Interrupt-on-change (`IRQ_F2P[4]`) wakes `t9-io-daemon` immediately to drive PS `D3` (**Red = UART TX**, **Green = UART RX**); PL active-low `D5..D8` flash during active SWD/prog and stay dark when idle |
 
-Four static ARMv7 Rust ELF binaries run on the Zynq Linux PS (using `musl` static linking — zero Python interpreter or runtime library dependencies):
+Four user-mode daemons + one CLI binary run on the Zynq Linux PS (static ARMv7 Rust ELF binaries via `musl`, plus `libplink_hid_shim.so` compiled natively against `glibc` for `/usr/bin/openocd`):
 
-- `t9-cmsis-dap`: Multi-pod `:3240` USB/IP server (`fork()` per attached pod), translates `DAP_Transfer` / `DAP_TransferBlock` / `DAP_SWJ_Sequence` directly into PL BRAM batches over UIO IRQs, bridges CDC TX/RX and `SET_LINE_CODING` baud changes over `/run/plink/uart-ctrl.sock`.
+- `t9-cmsis-dap`: Multi-pod `:3240` USB/IP server (`fork()` per attached pod) with **1024-byte CMSIS-DAP packets**, `TCP_QUICKACK` + `TCP_NODELAY`, **SWD protocol-error auto-derating**, and **lazy hardware locking** (`usb-pod{1,2,3}` kept during 24/7 USB/IP attach; `pod{1,2,3}` FPGA lock acquired only between `DAP_Connect` and `DAP_Disconnect`), bridging CDC TX/RX and `SET_LINE_CODING` baud changes over `/run/plink/uart-ctrl.sock`.
+- `t9-openocd`: Alternative on-board multi-channel OpenOCD server driving all 3 PL SWD engines (`0.0.0.0`) via OpenOCD's CMSIS-DAP HID backend preloaded with `libplink_hid_shim.so` (`AF_UNIX SOCK_SEQPACKET` -> Rust `DapProcessor` -> `/dev/uio{0,1,2}` MMIO, **zero CPU bit-banging**). Holds **zero hardware locks when idle**, acquires `pod{1..3}` on client TCP connect, exposes GDB / Telnet / TCL / RTT per channel (`3331..3333` / `4441..4443` / `6661..6663` / `9091..9093`), and releases the lock ~1 s after disconnect so `plink-tray` can stay attached 24/7 without conflicts.
 - `t9-uart-bridge`: Bridges `/dev/ttyPS1` (`:2000`) and UIO-IRQ `axi_uart_1` (`:2001`) simultaneously to USB/IP CDC and the Web UI, updating `/run/plink/uart.json`.
 - `t9-io-daemon`: HTTP/1.1 + SSE server (`:8080`), IRQ-driven `D3` LED controller, hardware `nRST` pulse sequencer controls, GPIO configurator, and firmware flash worker (`stm32flash` / `esptool`).
 - `t9-io`: CLI utility (`list`, `get`, `set`, `pulse`, `reset`, `tag`, `status`).
@@ -55,28 +56,28 @@ ping 192.168.2.99
 
 ### 3. Deploy Prebuilt Release to the Board (No Vivado or Compiler Needed)
 
-1. Clone this repository (which already includes the cross-compiled static ARMv7 binaries in `t9_programmer/bin/`) and download the matched **GitHub Release (`v4.0.0`)** bitstream files (`t9_programmer.bit`, `t9_programmer.hwh`, `t9_programmer_pcap.bin`, `manifest.json`) into e.g. `.\releases\v4.0.0\`.
+1. Clone this repository (which already includes the cross-compiled static ARMv7 binaries + `libplink_hid_shim.so` in `t9_programmer/bin/`) and download the matched **GitHub Release (`v4.1.0`)** bitstream files (`t9_programmer.bit`, `t9_programmer.hwh`, `t9_programmer_pcap.bin`, `manifest.json`) into e.g. `.\releases\v4.1.0\`.
 2. Verify offline without modifying the board:
 
 ```powershell
-.\deploy_to_board.ps1 -ReleasePath .\releases\v4.0.0
+.\deploy_to_board.ps1 -ReleasePath .\releases\v4.1.0
 ```
 
 3. Deploy to the live T9+ board (requires approval; enter sudo password `xilinx` when prompted):
 
 ```powershell
-.\deploy_to_board.ps1 -ReleasePath .\releases\v4.0.0 -AllowLiveHardware
+.\deploy_to_board.ps1 -ReleasePath .\releases\v4.1.0 -AllowLiveHardware
 ```
 
 What `deploy_to_board.ps1` + `t9_programmer/deploy.sh` do automatically:
 - Verifies release checksums against `manifest.json`.
-- Streams files cleanly to the board, installs systemd units under `/opt/plink/releases/<hash>` and flips `/opt/plink/current`.
-- Unloads legacy `plink-uartlite` / `uartlite.ko`, loads the ABI 4 FPGA bitstream via `fpga_manager`, sets `FCLK0 = 100 MHz`, applies the `plink-abi4-uio` Device Tree overlay, binds `uio_pdrv_genirq` on all 5 PL blocks (`/dev/uio*`), writes `/run/plink/fpga-ready` = `plink-abi-4`, and starts all four Rust/systemd services.
+- Streams files cleanly to the board, installs systemd units under `/opt/plink/releases/<hash>`, flips `/opt/plink/current`, and installs `/etc/plink/openocd.conf` if not already present.
+- Unloads legacy `plink-uartlite` / `uartlite.ko`, loads the ABI 4 FPGA bitstream via `fpga_manager`, sets `FCLK0 = 100 MHz`, applies the `plink-abi4-uio` Device Tree overlay, binds `uio_pdrv_genirq` on all 5 PL blocks (`/dev/uio*`), writes `/run/plink/fpga-ready` = `plink-abi-4`, and starts all five systemd services (`t9-fpga`, `t9-uart-bridge`, `t9-io-daemon`, `t9-cmsis-dap`, `t9-openocd`).
 
 Confirm health:
 
 ```powershell
-ssh xilinx@192.168.2.99 "systemctl is-active t9-fpga t9-uart-bridge t9-io-daemon t9-cmsis-dap && cat /run/plink/fpga-ready && ls /dev/uio*"
+ssh xilinx@192.168.2.99 "systemctl is-active t9-fpga t9-uart-bridge t9-io-daemon t9-cmsis-dap t9-openocd && cat /run/plink/fpga-ready && ls /dev/uio*"
 ```
 
 ### 4. Attach Probes in Windows
@@ -129,7 +130,35 @@ All pins are `3.3 V` only (`XC7Z010` LVCMOS33). Connect common **GND** (`J3.1`, 
 
 ## Using IDEs & CLI Tools
 
-### OpenOCD (Single or Parallel Targets)
+### Option A: On-Board OpenOCD Multi-Channel Server (`t9-openocd`, Zero USB/IP Overhead)
+
+Even with `plink-tray.exe` running 24/7 on Windows, each pod's hardware lock is acquired lazily only when a session connects. You can point **GDB**, **VS Code Cortex-Debug**, **CLion**, **Telnet**, or an **RTT viewer** straight at `192.168.2.99` over Ethernet with minimal round-trip latency:
+
+| Channel | FPGA SWD Base | GDB Port | Telnet Port | TCL Port | RTT Port |
+|---|---|---|---|---|---|
+| **SWD1** | `0x43C00000` | `3331` | `4441` | `6661` | `9091` |
+| **SWD2** | `0x43C10000` | `3332` | `4442` | `6662` | `9092` |
+| **SWD3** | `0x43C20000` | `3333` | `4443` | `6663` | `9093` |
+
+Example GDB & Telnet commands (runs simultaneously on Ch1 while Windows USB/IP CMSIS-DAP uses Ch2, and vice versa):
+
+```powershell
+arm-none-eabi-gdb firmware.elf -ex "target extended-remote 192.168.2.99:3331" -ex "monitor reset halt" -ex "load"
+# Telnet console + SEGGER RTT over TCP:
+ncat 192.168.2.99 4441   # or telnet 192.168.2.99 4441
+ncat 192.168.2.99 9091   # after `rtt setup 0x20000000 0x20000 "SEGGER RTT"; rtt start` in Telnet
+```
+
+To change target families or speeds (default: `stm32f4x` @ `12500 kHz`, `reset_mode = sysreset`), edit `/etc/plink/openocd.conf` on the board (settings reload automatically on the next client connection; see [`t9_programmer/openocd/openocd.conf`](t9_programmer/openocd/openocd.conf)):
+
+```ini
+target = stm32f4x
+speed_khz = 25000
+ch2_target = stm32f1x
+ch2_speed_khz = 8000
+```
+
+### Option B: Windows OpenOCD / IAR / Keil / pyOCD via USB/IP
 
 Select individual probes by serial number (`PLINK-SWD1-0001`, `PLINK-SWD2-0001`, `PLINK-SWD3-0001`) so multiple IDEs/debug sessions run cleanly in parallel:
 
@@ -166,7 +195,7 @@ Install the Rust target once (`rustup target add armv7-unknown-linux-musleabihf`
 cd t9_programmer\plink-rs
 cargo test --target x86_64-pc-windows-msvc --workspace
 cargo build --release --target armv7-unknown-linux-musleabihf --workspace
-foreach ($b in @("t9-cmsis-dap","t9-uart-bridge","t9-io-daemon","t9-io")) {
+foreach ($b in @("t9-cmsis-dap","t9-uart-bridge","t9-io-daemon","t9-io","t9-openocd")) {
     Copy-Item "target\armv7-unknown-linux-musleabihf\release\$b" "..\bin\$b" -Force
 }
 ```
@@ -178,5 +207,5 @@ Requires Vivado with Zynq-7000 support:
 ```powershell
 python scripts/release_manifest.py snapshot --output build_source_snapshot.json
 vivado -mode batch -source vivado/build_programmer_bitstream.tcl
-python scripts/release_manifest.py package --bit t9_programmer.bit --hwh t9_programmer.hwh --snapshot build_source_snapshot.json --output .\releases\v4.0.0
+python scripts/release_manifest.py package --bit t9_programmer.bit --hwh t9_programmer.hwh --snapshot build_source_snapshot.json --output .\releases\v4.1.0
 ```
